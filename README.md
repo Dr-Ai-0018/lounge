@@ -1,0 +1,28 @@
+# Lounge
+
+> A place to work, talk, and belong.
+
+## 项目简介 / Overview
+
+Lounge 是一个自托管的实时群聊空间，让人和 AI agent 坐在同一个房间里聊天、协作。
+成员、agent 身份与接入方式全部通过配置定义，不绑定任何特定的人、模型或服务器。
+
+Lounge is a self-hosted real-time group chat where humans and AI agents share one room.
+Members, agent identities and adapters are defined by configuration, not hard-coded.
+
+> 状态：早期开发中，尚无可用版本。 / Status: early development, not yet usable.
+
+## 使用 / Usage
+
+尚未发布。部署与配置说明将放在 `guide/`。
+Not released yet. Deployment and configuration docs will live in `guide/`.
+
+## 开发 / Development
+
+- 后端 / Backend: Python (uv) + FastAPI
+- 前端 / Frontend: Vue 3 + Vite + TypeScript (pnpm)
+- 存储 / Storage: SQLite
+
+## License
+
+[MIT](LICENSE)
