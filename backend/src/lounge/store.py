@@ -90,7 +90,10 @@ class Store:
     def __init__(self, data_dir: Path) -> None:
         data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._db = sqlite3.connect(data_dir / "lounge.db", check_same_thread=False)
+        db_path = data_dir / "lounge.db"
+        db_path.touch(mode=0o600, exist_ok=True)
+        db_path.chmod(0o600)  # SQLite creates -wal/-shm with the database file's mode
+        self._db = sqlite3.connect(db_path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA foreign_keys=ON")

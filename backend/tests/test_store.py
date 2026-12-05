@@ -20,7 +20,7 @@ def run(coro):
 def test_data_dir_is_private_and_wal(tmp_path, store):
     mode = stat.S_IMODE((tmp_path / "data").stat().st_mode)
     assert mode == 0o700
-    assert (tmp_path / "data" / "lounge.db").exists()
+    assert stat.S_IMODE((tmp_path / "data" / "lounge.db").stat().st_mode) == 0o600
 
 
 def test_messages_roundtrip_and_paging(store):
