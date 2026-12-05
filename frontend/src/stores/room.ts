@@ -150,6 +150,9 @@ export function createRoomStore() {
     }
   }
 
+  // Order never compares timestamps from different clocks: stored messages follow server ids,
+  // then this browser's unconfirmed messages, then streaming drafts in arrival order. A
+  // browser clock running behind the server would otherwise slot drafts above newer messages.
   const rows = computed<ChatRow[]>(() => [
     ...state.messages.map((message) => ({
       ...message,
@@ -157,7 +160,7 @@ export function createRoomStore() {
     })),
     ...state.pending,
     ...state.drafts,
-  ].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)))
+  ])
   const memberMap = computed(() => new Map(state.members.map((member) => [member.id, member])))
   const messageMap = computed(() => new Map(state.messages.map((message) => [message.id, message])))
 

@@ -242,3 +242,32 @@ async def test_cumulative_cost_becomes_per_run_delta(tmp_path):
 
     assert await store._run(costs) == [None, pytest.approx(0.4), pytest.approx(0.05)]
     store.close()
+
+
+@pytest.mark.parametrize(
+    ("chunks", "shown"),
+    [
+        (["[[pass]]"], ""),
+        (["[[", "pa", "ss]]"], ""),
+        (["  \n", "[[pass]]", "\n"], "  \n\n"),
+        (["good", "night [[e", "nd]]"], "goodnight "),
+        (["a [b] c"], "a [b] c"),
+        (["x [[", "y"], "x [[y"),
+        (["ends with ["], "ends with "),
+    ],
+)
+def test_marker_filter(chunks, shown):
+    from lounge.wake.prompt import MarkerFilter
+
+    f = MarkerFilter()
+    assert "".join(f.feed(c) for c in chunks) == shown
+
+
+async def test_silent_reply_never_streams(tmp_path):
+    willow = Scripted(always("[[pass]]"), chunks=4)
+    config, store, chat, engine, rec = make(tmp_path, {"willow": willow})
+    await chat.post("alex", "hi @willow")
+    await engine.idle()
+    assert rec.of("message.delta") == []
+    assert len(rec.of("message.discarded")) == 1
+    store.close()

@@ -26,7 +26,7 @@ from ..chat import ChatService
 from ..config import LoungeConfig, MemberConfig
 from ..hub import Hub
 from ..store import Message, Store
-from .prompt import build_prompt, parse_reply
+from .prompt import MarkerFilter, build_prompt, parse_reply
 
 log = logging.getLogger(__name__)
 
@@ -201,15 +201,21 @@ class WakeEngine:
 
     async def _stream(self, agent_id: str, run_id: int, prompt: str) -> tuple[str, Final]:
         final: Final | None = None
+        shown = MarkerFilter()
+        started = False
         async for event in self.adapters[agent_id].run(prompt):
             if isinstance(event, Delta):
-                if event.text:
+                text = shown.feed(event.text)
+                if not started:
+                    text = text.lstrip()
+                if text:
+                    started = True
                     self.hub.broadcast(
                         {
                             "type": "message.delta",
                             "run_id": run_id,
                             "author": agent_id,
-                            "text": event.text,
+                            "text": text,
                         }
                     )
             else:

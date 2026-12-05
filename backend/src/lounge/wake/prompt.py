@@ -64,3 +64,27 @@ def parse_reply(text: str) -> tuple[str, bool]:
     ended = END_MARKER in text
     body = text.replace(END_MARKER, "").replace(PASS_MARKER, "").strip()
     return body, ended
+
+
+class MarkerFilter:
+    """Strip control markers from a streamed reply before it is shown.
+
+    Text that might be the beginning of a marker (e.g. a trailing "[[pa") is held back until
+    the next chunk shows whether it is one, so a silent [[pass]] reply never flashes on screen.
+    """
+
+    MARKERS = (PASS_MARKER, END_MARKER)
+
+    def __init__(self) -> None:
+        self._held = ""
+
+    def feed(self, text: str) -> str:
+        buf = self._held + text
+        for marker in self.MARKERS:
+            buf = buf.replace(marker, "")
+        hold = 0
+        for k in range(1, min(len(buf), max(map(len, self.MARKERS))) + 1):
+            if any(m.startswith(buf[-k:]) for m in self.MARKERS):
+                hold = k
+        self._held = buf[len(buf) - hold :]
+        return buf[: len(buf) - hold]
