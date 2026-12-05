@@ -109,3 +109,9 @@ test('a new local day always starts a separator, and trailing imported history i
   const early = { key: 'b', id: 2, author: 'alex', created_at: new Date(2026, 0, 2, 0, 1).toISOString(), meta: { imported: true } }
   assert.deepEqual(kinds(timeline.buildTimeline([late, early], text, (id) => id)), ['IMPORT', 'time', 'a:single', 'time', 'b:single', 'MOVED IN'])
 })
+
+test('bold markers inside inline code or escaped do not hide the rest of a streaming reply', () => {
+  assert.equal(markdown.tidyPartial('value `a ** b` after'), 'value `a ** b` after')
+  assert.equal(markdown.tidyPartial('2 \\*\\* 3 then **bo'), '2 \\*\\* 3 then ')
+  assert.equal(markdown.tidyPartial('run `ls **'), 'run ')
+})

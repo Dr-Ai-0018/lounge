@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { initials, memberColor, summary } from '../lib/presentation'
 import { renderMarkdown } from '../lib/markdown'
 import type { GroupPosition } from '../lib/timeline'
+import { reducedMotion } from '../lib/motion'
 import type { ChatRow, RoomStore } from '../stores/room'
 
 const props = defineProps<{
@@ -19,13 +20,12 @@ const emit = defineEmits<{
 const author = computed(() => props.room.member(props.row.author))
 const own = computed(() => props.row.author === props.room.state.me)
 const leads = computed(() => props.position === 'single' || props.position === 'first')
-const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
 // New rows slide in; rows from a snapshot or history page, or drawn while the tab is hidden, don't.
-const entering = !props.room.isSettled(props.row.key) && !document.hidden && !reduced
+const entering = !props.room.isSettled(props.row.key) && !document.hidden && !reducedMotion.value
 
 // Streamed text is revealed a little every frame instead of in network-sized lumps. Each frame
 // drains a share of the backlog, so a big chunk catches up quickly and a trickle stays smooth.
-const shown = ref(props.row.draft && !reduced ? 0 : props.row.body.length)
+const shown = ref(props.row.draft && !reducedMotion.value ? 0 : props.row.body.length)
 let frame = 0
 function reveal() {
   const body = props.row.body
@@ -40,9 +40,13 @@ function reveal() {
   shown.value = next
   frame = requestAnimationFrame(reveal)
 }
-watch(() => props.row.body, (body) => {
-  if (reduced || document.hidden) shown.value = body.length
-  else if (!frame) frame = requestAnimationFrame(reveal)
+watch([() => props.row.body, reducedMotion], ([body, reduced]) => {
+  if (shown.value > body.length) shown.value = body.length // replaced, not appended
+  if (reduced || document.hidden) {
+    cancelAnimationFrame(frame)
+    frame = 0
+    shown.value = body.length
+  } else if (!frame) frame = requestAnimationFrame(reveal)
 }, { immediate: true })
 const visibleBody = computed(() => shown.value >= props.row.body.length ? props.row.body : props.row.body.slice(0, shown.value))
 const revealing = computed(() => props.row.draft || shown.value < props.row.body.length)
@@ -56,6 +60,7 @@ const time = computed(() => new Date(props.row.created_at).toLocaleTimeString('z
 const fullTime = computed(() => new Date(props.row.created_at).toLocaleString('zh-CN'))
 const showActions = ref(false)
 const picking = ref(false)
+const pickButton = ref<HTMLButtonElement>()
 const choices = computed(() => props.room.state.room?.reactions ?? [])
 const reactions = computed(() => Object.entries(props.row.reactions ?? {}).filter(([, ids]) => ids.length))
 
@@ -64,9 +69,14 @@ function reactionLabel(emoji: string, ids: string[]) {
   return `${names.join('、')}回应了 ${emoji}`
 }
 
-function react(emoji: string) {
+function closePicker() {
   picking.value = false
-  showActions.value = false
+  // The picker's buttons go away with it; hand focus back to the button that opened it.
+  pickButton.value?.focus()
+}
+
+function react(emoji: string) {
+  closePicker()
   if (props.row.id !== null) props.room.react(props.row.id, emoji)
 }
 let pressTimer: ReturnType<typeof setTimeout> | undefined
@@ -91,10 +101,9 @@ function onFocusOut(event: FocusEvent) {
 }
 
 function onKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && (picking.value || showActions.value)) {
-    picking.value = false
-    showActions.value = false
-  }
+  if (event.key !== 'Escape') return
+  if (picking.value) closePicker()
+  else showActions.value = false
 }
 
 async function onBodyClick(event: MouseEvent) {
@@ -175,6 +184,7 @@ onBeforeUnmount(() => {
           <time :datetime="row.created_at" :title="fullTime">{{ time }}</time>
           <button
             v-if="choices.length"
+            ref="pickButton"
             class="action"
             :aria-expanded="picking"
             aria-label="添加表情回应"
@@ -186,12 +196,12 @@ onBeforeUnmount(() => {
           <button class="action" :aria-label="`回复 ${author.display_name}`" title="回复" @click="reply">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M10 7 5 12l5 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" /><path d="M5.5 12H14a5 5 0 0 1 5 5v1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" /></svg>
           </button>
-          <Transition name="picker">
-            <div v-if="picking" class="reaction-picker" role="group" aria-label="选择表情">
-              <button v-for="emoji in choices" :key="emoji" class="pick" :aria-label="`回应 ${emoji}`" @click="react(emoji)">{{ emoji }}</button>
-            </div>
-          </Transition>
         </div>
+        <Transition name="picker">
+          <div v-if="picking" class="reaction-picker" role="group" aria-label="选择表情">
+            <button v-for="emoji in choices" :key="emoji" class="pick" :aria-label="`回应 ${emoji}`" @click="react(emoji)">{{ emoji }}</button>
+          </div>
+        </Transition>
       </div>
       <TransitionGroup v-if="reactions.length" name="chip" tag="div" class="reactions">
         <button

@@ -162,19 +162,23 @@
   background: var(--accent-soft);
 }
 
-.actions {
+.bubble-line {
   position: relative;
 }
 
+/* Anchored to the bubble's outer edge so it opens into the chat, never off-screen. */
 .reaction-picker {
   position: absolute;
   bottom: calc(100% + 6px);
   left: 0;
   z-index: 3;
   display: flex;
+  flex-wrap: wrap;
   gap: 2px;
+  width: max-content;
+  max-width: min(calc(100vw - 32px), 320px);
   padding: 4px;
-  border-radius: 999px;
+  border-radius: 22px;
   background: var(--bubble);
   box-shadow: var(--shadow-float);
 }
@@ -468,8 +472,8 @@
 }
 
 .can-animate.draft .md > p:last-child::after,
-.draft .md > :is(ul, ol):last-child > li:last-child::after,
-.draft .md > blockquote:last-child > :last-child::after {
+.can-animate.draft .md > :is(ul, ol):last-child > li:last-child::after,
+.can-animate.draft .md > blockquote:last-child > :last-child::after {
   animation: caret-breathe 1.2s ease-in-out infinite;
 }
 

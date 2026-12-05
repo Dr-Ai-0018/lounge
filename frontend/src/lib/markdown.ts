@@ -55,10 +55,19 @@ export function tidyPartial(text: string): string {
   // Inside a code block everything is literal, except a closing fence still arriving.
   if (fences % 2 === 1) return out.replace(/\n`{1,3}$/, '\n')
   out = out.replace(/(?<!`)`{1,2}$/, '')
-  const outside = out.replace(/```[\s\S]*?```/g, '')
-  if ((outside.match(/`/g)?.length ?? 0) % 2 === 1) out = out.slice(0, out.lastIndexOf('`'))
-  if ((outside.match(/\*\*/g)?.length ?? 0) % 2 === 1) out = out.slice(0, out.lastIndexOf('**'))
-  return out.replace(/(?<!\*)\*$/, '')
+  // Blank out code (fenced blocks, then inline spans) and escapes with same-length filler, so
+  // markers inside them are not counted and indices still line up with `out`.
+  const blank = (match: string) => ' '.repeat(match.length)
+  let masked = out.replace(/```[\s\S]*?```/g, blank).replace(/\\./g, blank)
+  const ticks = [...masked.matchAll(/`/g)]
+  if (ticks.length % 2 === 1) {
+    out = out.slice(0, ticks.at(-1)!.index)
+    masked = masked.slice(0, out.length)
+  }
+  masked = masked.replace(/`[^`\n]*`/g, blank)
+  const bold = [...masked.matchAll(/\*\*/g)]
+  if (bold.length % 2 === 1) out = out.slice(0, bold.at(-1)!.index)
+  return out.replace(/(?<![*\\])\*$/, '')
 }
 
 export function renderMarkdown(body: string, members: Member[], partial = false): string {

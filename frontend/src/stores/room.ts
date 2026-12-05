@@ -38,6 +38,9 @@ export function createRoomStore() {
   const aliases = reactive(new Map<number, string>())
   // Rows that arrived with a snapshot or history page appear without an entrance animation.
   const settled = new Set<string>()
+  // reaction.updated for a message we have not loaded yet, kept while a history page is on its
+  // way: the page may have been read before the reaction changed.
+  const lateReactions = new Map<number, Record<string, string[]>>()
   let historyTimer: ReturnType<typeof setTimeout> | undefined
   const acknowledgements = new Map<string, ReturnType<typeof setTimeout>>()
 
@@ -161,15 +164,21 @@ export function createRoomStore() {
       case 'reaction.updated': {
         const index = state.messages.findIndex((message) => message.id === event.message_id)
         if (index >= 0) state.messages[index] = { ...state.messages[index]!, reactions: event.reactions }
+        else if (state.loadingHistory) lateReactions.set(event.message_id, event.reactions)
         break
       }
-      case 'history':
+      case 'history': {
         settle(event.messages)
-        state.messages = unique([...event.messages, ...state.messages])
+        const page = event.messages.map((message) => lateReactions.has(message.id)
+          ? { ...message, reactions: lateReactions.get(message.id) }
+          : message)
+        lateReactions.clear()
+        state.messages = unique([...page, ...state.messages])
         state.hasMore = event.has_more
         finishHistory()
         state.historyVersion++
         break
+      }
       case 'error': {
         const pending = state.pending.find((item) => item.client_id === event.client_id)
         if (pending) fail(pending, `发送失败：${translateError(event.message)}`)

@@ -4,6 +4,7 @@ import type { ChatRow, RoomStore } from '../stores/room'
 import MessageItem from './MessageItem.vue'
 import { buildTimeline } from '../lib/timeline'
 import { initials, memberColor } from '../lib/presentation'
+import { reducedMotion } from '../lib/motion'
 
 const props = defineProps<{ room: RoomStore }>()
 const emit = defineEmits<{ reply: [row: ChatRow] }>()
@@ -27,13 +28,14 @@ function goBottom() {
   if (!element) return
   element.scrollTop = element.scrollHeight
   nearBottom.value = true
-  unread.value = 0
+  // Following the bottom while the tab is hidden is not the same as reading: keep the count.
+  if (!document.hidden) unread.value = 0
 }
 
 function onScroll() {
   const element = scroller.value!
   nearBottom.value = element.scrollHeight - element.scrollTop - element.clientHeight < 72
-  if (nearBottom.value) unread.value = 0
+  if (nearBottom.value && !document.hidden) unread.value = 0
   if (element.scrollTop <= 48) props.room.loadHistory()
 }
 
@@ -123,6 +125,7 @@ function observeDrafts() {
 
 function onVisibility() {
   pageVisible.value = !document.hidden
+  if (pageVisible.value && nearBottom.value) unread.value = 0
 }
 
 watch(content, (element, old) => {
@@ -171,8 +174,18 @@ function rowTops() {
   }
   return tops
 }
+function sameOrder(a: string[], b: string[]) {
+  const shared = new Set(a.filter((key) => b.includes(key)))
+  const x = a.filter((key) => shared.has(key))
+  const y = b.filter((key) => shared.has(key))
+  return x.every((key, index) => key === y[index])
+}
 onBeforeUpdate(() => {
-  before = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? undefined : rowTops()
+  before = undefined
+  if (reducedMotion.value || !content.value) return
+  // Only pay for layout reads when the upcoming rows actually change relative order.
+  const shownKeys = [...content.value.querySelectorAll<HTMLElement>('.message-row')].map((node) => node.dataset.messageKey!)
+  if (!sameOrder(shownKeys, rows.value.map((row) => row.key))) before = rowTops()
 })
 onUpdated(() => {
   if (!before?.size) return
@@ -198,7 +211,7 @@ defineExpose({ goBottom })
 </script>
 
 <template>
-  <section class="message-area" aria-label="聊天区域">
+  <section class="message-area" :class="{ paused: !pageVisible }" aria-label="聊天区域">
     <div ref="scroller" class="message-scroll" tabindex="0" aria-label="聊天消息，可向上滚动加载历史" @scroll.passive="onScroll">
       <div v-if="!room.state.loaded" class="room-placeholder" role="status">
         <span class="placeholder-lamp" aria-hidden="true" />
@@ -223,7 +236,6 @@ defineExpose({ goBottom })
           <template v-else>
           <div v-if="item.row.id !== null && item.row.id === unreadFrom" class="unread-divider" role="note"><span>以下是新消息</span></div>
           <MessageItem
-            v-else
             :row="item.row"
             :room="room"
             :position="item.position"
@@ -399,6 +411,12 @@ defineExpose({ goBottom })
   flex: 1;
   height: 1px;
   background: color-mix(in srgb, var(--accent-strong) 35%, transparent);
+}
+
+/* Nothing breathes or bounces while the tab is in the background. */
+.paused :deep(*),
+.paused :deep(*::after) {
+  animation-play-state: paused !important;
 }
 
 .typing-rows {
