@@ -42,7 +42,9 @@ An invalid config refuses to start and names the offending field.
 
 ### `[members.adapter]`
 
-Common keys: `timeout_seconds` (default 300), `extra_args` (appended to the command line).
+Common keys: `timeout_seconds` (default 300), `extra_args` (appended to the command line),
+`cwd` (working directory for the agent process; Claude Code looks sessions up by project
+directory, so set it to the directory the session was created in).
 
 - `type = "claude_cli"`: `session_id`, `max_budget_usd` (required, per wake-up),
   `executable` (default `claude`), `allow_tools` (default `false` — the agent only chats).

@@ -12,11 +12,12 @@ from .subprocess_util import Process
 class CommandAdapter:
     def __init__(self, config: CommandAdapterConfig) -> None:
         self.argv = [*config.argv, *config.extra_args]
+        self.cwd = str(config.cwd) if config.cwd else None
 
     async def run(self, prompt: str) -> AsyncIterator[AdapterEvent]:
         parts: list[str] = []
         try:
-            async with Process(self.argv, prompt) as proc:
+            async with Process(self.argv, prompt, cwd=self.cwd) as proc:
                 async for text in proc.chunks():
                     parts.append(text)
                     yield Delta(text)

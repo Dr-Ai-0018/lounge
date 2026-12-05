@@ -46,8 +46,11 @@ class LimitsConfig(_Strict):
 
 
 class _AdapterBase(_Strict):
-    timeout_seconds: int = Field(300, ge=5, le=3600)
+    timeout_seconds: float = Field(300, gt=0, le=3600)
     extra_args: list[str] = Field(default_factory=list)
+    # Working directory for the agent process. Claude Code finds sessions by project
+    # directory, so set this to the directory the session was created in.
+    cwd: Path | None = None
 
 
 class ClaudeCliAdapter(_AdapterBase):
@@ -166,8 +169,12 @@ def _resolve_paths(config: LoungeConfig, base: Path) -> LoungeConfig:
         return p if p.is_absolute() else (base / p).resolve()
 
     server = config.server.model_copy(update={"data_dir": resolve(config.server.data_dir)})
-    members = [
-        m.model_copy(update={"persona_file": resolve(m.persona_file)}) if m.persona_file else m
-        for m in config.members
-    ]
+    members = []
+    for m in config.members:
+        update: dict[str, object] = {}
+        if m.persona_file:
+            update["persona_file"] = resolve(m.persona_file)
+        if m.adapter and m.adapter.cwd:
+            update["adapter"] = m.adapter.model_copy(update={"cwd": resolve(m.adapter.cwd)})
+        members.append(m.model_copy(update=update) if update else m)
     return config.model_copy(update={"server": server, "members": members})

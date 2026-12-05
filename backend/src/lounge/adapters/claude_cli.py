@@ -1,0 +1,83 @@
+"""Wake a Claude Code session with `claude -p --resume`, streaming the reply.
+
+Output is `--output-format stream-json`: partial text arrives as `stream_event` lines
+carrying `content_block_delta`/`text_delta`, and the run ends with a `result` line whose
+`result` field is the authoritative final text and `total_cost_usd` the spend.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from typing import Any
+
+from ..config import ClaudeCliAdapter as ClaudeCliConfig
+from .base import AdapterError, AdapterEvent, Delta, Final
+from .subprocess_util import Process
+
+
+def build_argv(config: ClaudeCliConfig) -> list[str]:
+    argv = [
+        config.executable,
+        "-p",
+        "--resume",
+        config.session_id,
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--max-budget-usd",
+        f"{config.max_budget_usd:g}",
+    ]
+    if not config.allow_tools:
+        argv += ["--tools", "", "--strict-mcp-config"]
+    return argv + config.extra_args
+
+
+def text_delta(event: dict[str, Any]) -> str | None:
+    if event.get("type") != "stream_event":
+        return None
+    inner = event.get("event") or {}
+    delta = inner.get("delta") or {}
+    if inner.get("type") == "content_block_delta" and delta.get("type") == "text_delta":
+        text = delta.get("text")
+        return text if isinstance(text, str) else None
+    return None
+
+
+class ClaudeCliAdapter:
+    def __init__(self, config: ClaudeCliConfig) -> None:
+        self.config = config
+        self.argv = build_argv(config)
+
+    async def run(self, prompt: str) -> AsyncIterator[AdapterEvent]:
+        result: dict[str, Any] | None = None
+        cwd = str(self.config.cwd) if self.config.cwd else None
+        try:
+            async with Process(self.argv, prompt, cwd=cwd) as proc:
+                async for line in proc.lines():
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    if (text := text_delta(event)) is not None:
+                        yield Delta(text)
+                    elif event.get("type") == "result":
+                        result = event
+                code, err = await proc.finish()
+        except OSError as exc:
+            raise AdapterError(f"could not start {self.config.executable!r}: {exc}") from exc
+
+        if result is None:
+            raise AdapterError(f"claude exited with {code} without a result: {err.strip()}")
+        cost = result.get("total_cost_usd")
+        cost = float(cost) if isinstance(cost, int | float) else None
+        if result.get("is_error") or result.get("subtype") != "success":
+            detail = result.get("result") or result.get("errors") or err.strip()
+            raise AdapterError(f"claude run failed ({result.get('subtype')}): {detail}")
+        text = result.get("result")
+        if not isinstance(text, str):
+            raise AdapterError("claude result has no text")
+        yield Final(text, cost_usd=cost)
