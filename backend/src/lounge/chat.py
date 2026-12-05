@@ -45,6 +45,22 @@ class ChatService:
         self.hub = hub
         self.listeners: list[MessageListener] = []
 
+    async def react(
+        self, author: str, message_id: int, emoji: str, *, toggle: bool = False
+    ) -> None:
+        if self.config.member(author) is None:
+            raise ChatError(f"unknown author {author!r}")
+        if emoji not in self.config.room.reactions:
+            raise ChatError("emoji is not in room.reactions")
+        try:
+            reactions = await self.store.react(message_id, author, emoji, toggle=toggle)
+        except ValueError as exc:
+            raise ChatError(str(exc)) from exc
+        if reactions is not None:
+            self.hub.broadcast(
+                {"type": "reaction.updated", "message_id": message_id, "reactions": reactions}
+            )
+
     async def post(
         self,
         author: str,

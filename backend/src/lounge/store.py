@@ -31,6 +31,13 @@ CREATE TABLE IF NOT EXISTS agent_cursors (
     agent_id     TEXT PRIMARY KEY,
     last_seen_id INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reactions (
+    message_id INTEGER NOT NULL REFERENCES messages(id),
+    member     TEXT NOT NULL,
+    emoji      TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (message_id, member, emoji)
+);
 CREATE TABLE IF NOT EXISTS wake_runs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     agent_id    TEXT NOT NULL,
@@ -41,7 +48,8 @@ CREATE TABLE IF NOT EXISTS wake_runs (
     status      TEXT NOT NULL DEFAULT 'running',
     message_id  INTEGER REFERENCES messages(id),
     cost_usd    REAL,
-    error       TEXT
+    error       TEXT,
+    counts_as_turn INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS wake_runs_day ON wake_runs(day, trigger, status);
 CREATE TABLE IF NOT EXISTS room_state (
@@ -63,6 +71,7 @@ class Message:
     reply_to: int | None
     created_at: str
     meta: dict[str, Any] = field(default_factory=dict)
+    reactions: dict[str, list[str]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -72,10 +81,11 @@ class Message:
             "reply_to": self.reply_to,
             "created_at": self.created_at,
             "meta": self.meta,
+            "reactions": self.reactions,
         }
 
 
-def _row_to_message(row: sqlite3.Row) -> Message:
+def _row_to_message(row: sqlite3.Row, reactions: dict[str, list[str]]) -> Message:
     return Message(
         id=row["id"],
         author=row["author"],
@@ -83,7 +93,33 @@ def _row_to_message(row: sqlite3.Row) -> Message:
         reply_to=row["reply_to"],
         created_at=row["created_at"],
         meta=json.loads(row["meta"]),
+        reactions=reactions,
     )
+
+
+def _reaction_maps(
+    db: sqlite3.Connection, message_ids: list[int]
+) -> dict[int, dict[str, list[str]]]:
+    maps: dict[int, dict[str, list[str]]] = {}
+    # Bound the placeholders even for an unbounded unread-history query.
+    for offset in range(0, len(message_ids), 500):
+        batch = message_ids[offset : offset + 500]
+        placeholders = ",".join("?" for _ in batch)
+        rows = db.execute(
+            f"SELECT message_id, member, emoji FROM reactions WHERE message_id IN ({placeholders})"
+            " ORDER BY created_at, rowid",
+            batch,
+        )
+        for row in rows:
+            maps.setdefault(row["message_id"], {}).setdefault(row["emoji"], []).append(
+                row["member"]
+            )
+    return maps
+
+
+def _messages_with_reactions(db: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[Message]:
+    maps = _reaction_maps(db, [row["id"] for row in rows])
+    return [_row_to_message(row, maps.get(row["id"], {})) for row in rows]
 
 
 class Store:
@@ -98,6 +134,11 @@ class Store:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA foreign_keys=ON")
         self._db.executescript(SCHEMA)
+        columns = {row["name"] for row in self._db.execute("PRAGMA table_info(wake_runs)")}
+        if "counts_as_turn" not in columns:
+            self._db.execute(
+                "ALTER TABLE wake_runs ADD COLUMN counts_as_turn INTEGER NOT NULL DEFAULT 1"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -141,7 +182,7 @@ class Store:
     async def get_message(self, message_id: int) -> Message | None:
         def op(db: sqlite3.Connection) -> Message | None:
             row = db.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
-            return _row_to_message(row) if row else None
+            return _messages_with_reactions(db, [row])[0] if row else None
 
         return await self._run(op)
 
@@ -154,7 +195,7 @@ class Store:
             if limit is not None:
                 sql += " LIMIT ?"
                 params += (limit,)
-            return [_row_to_message(r) for r in db.execute(sql, params)]
+            return _messages_with_reactions(db, db.execute(sql, params).fetchall())
 
         return await self._run(op)
 
@@ -171,7 +212,7 @@ class Store:
                     "SELECT * FROM messages WHERE id < ? ORDER BY id DESC LIMIT ?",
                     (before_id, limit),
                 ).fetchall()
-            return [_row_to_message(r) for r in reversed(rows)]
+            return _messages_with_reactions(db, list(reversed(rows)))
 
         return await self._run(op)
 
@@ -179,6 +220,36 @@ class Store:
         def op(db: sqlite3.Connection) -> int:
             row = db.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()
             return int(row[0])
+
+        return await self._run(op)
+
+    # -- reactions ------------------------------------------------------------
+
+    async def react(
+        self, message_id: int, member: str, emoji: str, *, toggle: bool = False
+    ) -> dict[str, list[str]] | None:
+        """Add or toggle a reaction atomically; return None for an unchanged add."""
+
+        def op(db: sqlite3.Connection) -> dict[str, list[str]] | None:
+            if (
+                not 0 < message_id <= 2**63 - 1
+                or not db.execute("SELECT 1 FROM messages WHERE id = ?", (message_id,)).fetchone()
+            ):
+                raise ValueError(f"reaction message {message_id} does not exist")
+            params = (message_id, member, emoji)
+            if toggle:
+                deleted = db.execute(
+                    "DELETE FROM reactions WHERE message_id = ? AND member = ? AND emoji = ?",
+                    params,
+                ).rowcount
+                if deleted:
+                    return _reaction_maps(db, [message_id]).get(message_id, {})
+            added = db.execute(
+                "INSERT OR IGNORE INTO reactions (message_id, member, emoji, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (*params, utcnow()),
+            ).rowcount
+            return _reaction_maps(db, [message_id]).get(message_id, {}) if added else None
 
         return await self._run(op)
 
@@ -222,12 +293,13 @@ class Store:
         message_id: int | None = None,
         cost_usd: float | None = None,
         error: str | None = None,
+        counts_as_turn: bool = True,
     ) -> None:
         def op(db: sqlite3.Connection) -> None:
             db.execute(
                 "UPDATE wake_runs SET finished_at = ?, status = ?, message_id = ?,"
-                " cost_usd = ?, error = ? WHERE id = ?",
-                (utcnow(), status, message_id, cost_usd, error, run_id),
+                " cost_usd = ?, error = ?, counts_as_turn = ? WHERE id = ?",
+                (utcnow(), status, message_id, cost_usd, error, counts_as_turn, run_id),
             )
 
         await self._run(op)
@@ -238,7 +310,7 @@ class Store:
         def op(db: sqlite3.Connection) -> int:
             row = db.execute(
                 "SELECT COUNT(*) FROM wake_runs WHERE day = ? AND trigger = 'agent'"
-                " AND status IN ('running', 'ok', 'pass')",
+                " AND status IN ('running', 'ok', 'pass') AND counts_as_turn = 1",
                 (day,),
             ).fetchone()
             return int(row[0])

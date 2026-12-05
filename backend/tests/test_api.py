@@ -197,3 +197,83 @@ def test_serves_built_frontend(tmp_path, monkeypatch):
         assert c.get("/api/health").json() == {"ok": True}
         with c.websocket_connect("/ws") as ws:
             assert ws.receive_json()["type"] == "snapshot"
+
+
+def test_snapshot_room_and_live_activity(client):
+    hub = client.app.state.hub
+    client.portal.call(hub.set_activity, "willow", "thinking")
+    client.portal.call(hub.set_typing, "willow", True)
+    with client.websocket_connect("/ws") as ws:
+        snap = ws.receive_json()
+        assert snap["room"] == {
+            "name": "Lounge",
+            "reactions": ["❤️", "😂", "👍", "🥺", "🌙", "☕"],
+        }
+        assert snap["activity"] == {"willow": "thinking"}
+        assert snap["typing"] == ["willow"]
+
+
+@pytest.fixture
+def quiet_client(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOUNGE_TOKEN", raising=False)
+    data = make_config(tmp_path).model_dump()
+    data["members"] = data["members"][:1]
+    data["room"] = {"name": "客厅", "reactions": ["😂", "☕"]}
+    with TestClient(create_app(LoungeConfig.model_validate(data))) as c:
+        yield c
+
+
+def test_reaction_toggle_fanout_snapshot_and_history(quiet_client):
+    with (
+        quiet_client.websocket_connect("/ws") as a,
+        quiet_client.websocket_connect("/ws") as b,
+    ):
+        snap = recv_until(a, "snapshot")
+        assert snap["room"] == {"name": "客厅", "reactions": ["😂", "☕"]}
+        assert snap["activity"] == {}
+        recv_until(b, "snapshot")
+        a.send_json({"type": "message.send", "body": "hello"})
+        first = recv_until(a, "message.created")["message"]
+        assert first["reactions"] == {}
+        recv_until(b, "message.created")
+        for expected in ({"😂": ["alex"]}, {}, {"😂": ["alex"]}):
+            a.send_json({"type": "reaction.toggle", "message_id": first["id"], "emoji": "😂"})
+            for ws in (a, b):
+                assert recv_until(ws, "reaction.updated") == {
+                    "type": "reaction.updated",
+                    "message_id": first["id"],
+                    "reactions": expected,
+                }
+        with quiet_client.websocket_connect("/ws") as c:
+            snap = recv_until(c, "snapshot")
+            assert snap["messages"][0]["reactions"] == {"😂": ["alex"]}
+            c.send_json({"type": "history.before", "before_id": first["id"] + 1})
+            hist = recv_until(c, "history")
+            assert hist["messages"][0]["reactions"] == {"😂": ["alex"]}
+
+
+@pytest.mark.parametrize(
+    ("fields", "code"),
+    [
+        ({}, "bad_event"),
+        ({"message_id": 1}, "bad_event"),
+        ({"message_id": "1", "emoji": "😂"}, "bad_event"),
+        ({"message_id": True, "emoji": "😂"}, "bad_event"),
+        ({"message_id": 1.0, "emoji": "😂"}, "bad_event"),
+        ({"message_id": 1, "emoji": ["😂"]}, "bad_event"),
+        ({"message_id": 1, "emoji": None}, "bad_event"),
+        ({"message_id": 1, "emoji": "👍"}, "rejected"),
+        ({"message_id": 1, "emoji": ""}, "rejected"),
+        ({"message_id": 999, "emoji": "😂"}, "rejected"),
+        ({"message_id": 2**100, "emoji": "😂"}, "rejected"),
+    ],
+)
+def test_reaction_errors_leave_socket_open(quiet_client, fields, code):
+    with quiet_client.websocket_connect("/ws") as ws:
+        recv_until(ws, "snapshot")
+        ws.send_json({"type": "message.send", "body": "hello"})
+        message_id = recv_until(ws, "message.created")["message"]["id"]
+        ws.send_json({"type": "reaction.toggle", **fields})
+        assert recv_until(ws, "error")["code"] == code
+        ws.send_json({"type": "reaction.toggle", "message_id": message_id, "emoji": "😂"})
+        assert recv_until(ws, "reaction.updated")["reactions"] == {"😂": ["alex"]}

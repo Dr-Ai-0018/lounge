@@ -107,9 +107,11 @@ def create_app(config: LoungeConfig) -> FastAPI:
             snapshot = {
                 "type": "snapshot",
                 "me": me,
+                "room": config.room.model_dump(),
                 "members": member_view(config),
                 "online": hub.online(),
                 "typing": hub.typing(),
+                "activity": hub.activity(),
                 "messages": [m.to_dict() for m in shown],
                 "has_more": len(recent) > page,
             }
@@ -150,6 +152,17 @@ def create_app(config: LoungeConfig) -> FastAPI:
                 )
             except ChatError as exc:
                 send_error(client, "rejected", str(exc), event.get("client_id"))
+        elif kind == "reaction.toggle":
+            message_id, emoji = event.get("message_id"), event.get("emoji")
+            if type(message_id) is not int or not isinstance(emoji, str):
+                send_error(
+                    client, "bad_event", "reaction.toggle needs integer message_id and emoji"
+                )
+                return
+            try:
+                await chat.react(me, message_id, emoji, toggle=True)
+            except ChatError as exc:
+                send_error(client, "rejected", str(exc))
         elif kind == "typing":
             hub.set_typing(me, bool(event.get("on")), ttl=HUMAN_TYPING_TTL)
         elif kind == "history.before":

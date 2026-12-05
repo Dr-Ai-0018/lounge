@@ -55,7 +55,7 @@ def test_import_appends_in_order_with_timestamps(tmp_path, cfg_path, capsys):
     store.close()
     assert [(m.author, m.body) for m in msgs] == [("willow", "早上好"), ("alex", "hi")]
     assert msgs[0].created_at == "2026-10-24T00:00:00.000+00:00"
-    assert msgs[0].meta == {"imported": True}
+    assert all(m.to_dict()["meta"] == {"imported": True} for m in msgs)
 
 
 @pytest.mark.parametrize(
