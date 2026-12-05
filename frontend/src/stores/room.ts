@@ -105,7 +105,12 @@ export function createRoomStore() {
 
   function receive(event: ServerEvent) {
     switch (event.type) {
-      case 'snapshot':
+      case 'snapshot': {
+        // A snapshot replaces everything on screen, so only its own messages need their keys
+        // remembered; this keeps both tables bounded across reconnects.
+        const ids = new Set(event.messages.map((message) => message.id))
+        for (const id of [...aliases.keys()]) if (!ids.has(id)) aliases.delete(id)
+        settled.clear()
         state.me = event.me
         state.room = event.room ?? null
         state.members = event.members
@@ -121,6 +126,7 @@ export function createRoomStore() {
         finishHistory()
         state.snapshotVersion++
         break
+      }
       case 'message.created': {
         const replaced = state.pending.find((item) => event.client_id && item.client_id === event.client_id)
           ?? state.drafts.find((item) => event.run_id !== undefined && item.run_id === event.run_id)
