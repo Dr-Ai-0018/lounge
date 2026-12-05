@@ -15,7 +15,7 @@ export function initials(name: string): string {
   // One CJK character reads as a name on its own; Latin names take their initials.
   if (/\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Hangul}/u.test(chars[0] ?? '')) return chars[0]!
   const words = name.trim().split(/\s+/).filter(Boolean)
-  const letters = words.length > 1 ? words.slice(0, 2).map((word) => Array.from(word)[0]) : chars.slice(0, 2)
+  const letters = words.length > 1 ? words.slice(0, 2).map((word) => Array.from(word)[0]) : chars.slice(0, 1)
   return letters.join('').toLocaleUpperCase()
 }
 

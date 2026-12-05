@@ -1,15 +1,18 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onBeforeUpdate, onMounted, onUpdated, ref, watch } from 'vue'
 import type { ChatRow, RoomStore } from '../stores/room'
 import MessageItem from './MessageItem.vue'
 import { buildTimeline } from '../lib/timeline'
+import { initials, memberColor } from '../lib/presentation'
 
 const props = defineProps<{ room: RoomStore }>()
 const emit = defineEmits<{ reply: [row: ChatRow] }>()
 const scroller = ref<HTMLElement>()
 const content = ref<HTMLElement>()
 const nearBottom = ref(true)
-const hasNew = ref(false)
+const unread = ref(0)
+// First message that arrived while you were scrolled up; a divider marks it until you reply.
+const unreadFrom = ref<number | null>(null)
 const notice = ref('')
 const activeId = ref<number | null>(null)
 const visible = ref(new Set<string>())
@@ -24,15 +27,23 @@ function goBottom() {
   if (!element) return
   element.scrollTop = element.scrollHeight
   nearBottom.value = true
-  hasNew.value = false
+  unread.value = 0
 }
 
 function onScroll() {
   const element = scroller.value!
   nearBottom.value = element.scrollHeight - element.scrollTop - element.clientHeight < 72
-  if (nearBottom.value) hasNew.value = false
+  if (nearBottom.value) unread.value = 0
   if (element.scrollTop <= 48) props.room.loadHistory()
 }
+
+// Someone typing (or an agent thinking) who has no streaming draft on screen yet.
+const typers = computed(() => {
+  const streaming = new Set(rows.value.filter((row) => row.draft).map((row) => row.author))
+  return props.room.state.typing
+    .filter((id) => id !== props.room.state.me && !streaming.has(id))
+    .map((id) => props.room.member(id))
+})
 
 const timeline = computed(() => {
   const room = props.room.roomName.value
@@ -65,6 +76,7 @@ watch(() => ({
   history: props.room.state.historyVersion,
   signature: rows.value.map((row) => `${row.key}:${row.body}:${row.delivery}`).join('\0'),
   tail: rows.value.at(-1)?.key,
+  typers: typers.value.map((member) => member.id).join(','),
 }), async (value, previous) => {
   const element = scroller.value
   if (!element) return
@@ -84,7 +96,23 @@ watch(() => ({
       element.scrollTop = top + anchor.getBoundingClientRect().top - offset
     } else element.scrollTop = top + element.scrollHeight - height
   } else if (pinned) goBottom()
-  else if (value.tail !== previous.tail) hasNew.value = true
+})
+
+// Count messages from others that land while you are reading further up.
+watch(() => props.room.state.messages.at(-1)?.id, (last, before) => {
+  if (last === undefined || before === undefined || last <= before) return
+  const fresh = props.room.state.messages.filter((message) => message.id > before && message.author !== props.room.state.me)
+  if (!fresh.length) return
+  if (nearBottom.value && !document.hidden) return
+  if (unread.value === 0) unreadFrom.value = fresh[0]!.id
+  unread.value += fresh.length
+})
+watch(() => props.room.state.pending.length, (now, before) => {
+  if (now > before) unreadFrom.value = null
+})
+watch(() => props.room.state.snapshotVersion, () => {
+  unread.value = 0
+  unreadFrom.value = null
 })
 
 function observeDrafts() {
@@ -96,6 +124,11 @@ function observeDrafts() {
 function onVisibility() {
   pageVisible.value = !document.hidden
 }
+
+watch(content, (element, old) => {
+  if (old) resize?.unobserve(old)
+  if (element) resize?.observe(element)
+})
 
 watch(() => rows.value.filter((row) => row.draft).map((row) => row.key).join(','), async () => {
   await nextTick()
@@ -113,8 +146,10 @@ onMounted(() => {
     visible.value = next
   }, { root: scroller.value })
   observeDrafts()
+  // Follow the bottom while the viewport resizes or content grows (streamed text being revealed).
   resize = new ResizeObserver(() => { if (nearBottom.value) goBottom() })
   if (scroller.value) resize.observe(scroller.value)
+  if (content.value) resize.observe(content.value)
   document.addEventListener('visibilitychange', onVisibility)
   goBottom()
 })
@@ -124,6 +159,39 @@ onBeforeUnmount(() => {
   resize?.disconnect()
   clearTimeout(highlightTimer)
   document.removeEventListener('visibilitychange', onVisibility)
+})
+
+// When two replies stream at once and the second finishes first, it is stored first and moves
+// above the other. Slide the rows that changed places instead of letting them jump (FLIP).
+let before: Map<string, number> | undefined
+function rowTops() {
+  const tops = new Map<string, number>()
+  for (const node of content.value?.querySelectorAll<HTMLElement>('.message-row') ?? []) {
+    tops.set(node.dataset.messageKey!, node.offsetTop)
+  }
+  return tops
+}
+onBeforeUpdate(() => {
+  before = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? undefined : rowTops()
+})
+onUpdated(() => {
+  if (!before?.size) return
+  const old = [...before.keys()]
+  const now = rowTops()
+  const common = (keys: string[]) => keys.filter((key) => before!.has(key) && now.has(key))
+  const was = common(old)
+  const is = common([...now.keys()])
+  if (was.join() === is.join()) return
+  is.forEach((key, index) => {
+    if (was[index] === key) return
+    const node = content.value?.querySelector<HTMLElement>(`[data-message-key="${CSS.escape(key)}"]`)
+    const delta = before!.get(key)! - now.get(key)!
+    if (!node || !delta) return
+    node.animate([{ transform: `translateY(${delta}px)` }, { transform: 'none' }], {
+      duration: 220,
+      easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)',
+    })
+  })
 })
 
 defineExpose({ goBottom })
@@ -152,6 +220,8 @@ defineExpose({ goBottom })
         <template v-for="item in timeline" :key="item.key">
           <div v-if="item.kind === 'time'" class="time-marker"><span>{{ item.label }}</span></div>
           <div v-else-if="item.kind === 'system'" class="system-line" role="note"><span>{{ item.text }}</span></div>
+          <template v-else>
+          <div v-if="item.row.id !== null && item.row.id === unreadFrom" class="unread-divider" role="note"><span>以下是新消息</span></div>
           <MessageItem
             v-else
             :row="item.row"
@@ -162,14 +232,25 @@ defineExpose({ goBottom })
             @reply="emit('reply', $event)"
             @jump="jump"
           />
+          </template>
         </template>
+        <TransitionGroup name="typing" tag="div" class="typing-rows">
+          <div v-for="member in typers" :key="member.id" class="typing-row" :style="{ '--member-color': memberColor(member) }">
+            <span class="avatar" aria-hidden="true">{{ initials(member.display_name) }}</span>
+            <span class="typing-bubble" role="img" :aria-label="`${member.display_name}正在输入`">
+              <i /><i /><i />
+            </span>
+          </div>
+        </TransitionGroup>
       </div>
     </div>
     <div v-if="notice" class="list-notice" role="status">{{ notice }}<button class="text-button" aria-label="关闭提示" @click="notice = ''">关闭</button></div>
-    <button v-if="hasNew" class="new-message" @click="goBottom">
-      有新消息
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m6 9 6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
-    </button>
+    <Transition name="pop">
+      <button v-if="!nearBottom && room.state.loaded" class="to-bottom" :aria-label="unread ? `回到最新，${unread} 条新消息` : '回到最新'" @click="goBottom">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m6 9 6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+        <span v-if="unread" class="badge">{{ unread > 99 ? '99+' : unread }}</span>
+      </button>
+    </Transition>
   </section>
 </template>
 
@@ -256,19 +337,122 @@ defineExpose({ goBottom })
   box-shadow: 0 0 0 10px color-mix(in srgb, var(--lamp) 18%, transparent), 0 0 46px 18px color-mix(in srgb, var(--lamp) 30%, transparent);
 }
 
-.new-message {
+.to-bottom {
   position: absolute;
   right: var(--space-5);
   bottom: var(--space-4);
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  color: var(--muted);
+  background: var(--bubble);
+  box-shadow: var(--shadow-float);
+}
+
+.to-bottom:hover {
+  color: var(--accent);
+}
+
+.badge {
+  position: absolute;
+  top: -6px;
+  left: 50%;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  transform: translateX(-50%);
+  border-radius: 999px;
+  background: var(--accent-strong);
+  color: var(--on-accent);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 20px;
+  text-align: center;
+}
+
+.pop-enter-active,
+.pop-leave-active {
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.pop-enter-from,
+.pop-leave-to {
+  opacity: 0;
+  transform: translateY(6px) scale(0.9);
+}
+
+.unread-divider {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 8px 14px;
+  gap: 12px;
+  margin: 18px 0 4px;
   color: var(--accent);
+  font-size: 12px;
+}
+
+.unread-divider::before,
+.unread-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: color-mix(in srgb, var(--accent-strong) 35%, transparent);
+}
+
+.typing-rows {
+  position: relative;
+}
+
+/* Typing: a small bubble of three breathing dots beside the typer's avatar. */
+.typing-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.typing-bubble {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: var(--radius) var(--radius) var(--radius) var(--radius-tight);
   background: var(--bubble);
-  border-radius: 999px;
-  box-shadow: var(--shadow-float);
-  font-size: 13px;
+  box-shadow: var(--shadow);
+}
+
+.typing-bubble i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+  opacity: 0.5;
+  animation: typing-dot 1.2s ease-in-out infinite;
+}
+
+.typing-bubble i:nth-child(2) { animation-delay: 0.15s; }
+.typing-bubble i:nth-child(3) { animation-delay: 0.3s; }
+
+@keyframes typing-dot {
+  0%, 60%, 100% { opacity: 0.35; transform: translateY(0); }
+  30% { opacity: 0.9; transform: translateY(-3px); }
+}
+
+.typing-enter-active,
+.typing-leave-active {
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.typing-enter-from,
+.typing-leave-to {
+  opacity: 0;
+  transform: translateY(6px);
+}
+
+.typing-leave-active {
+  position: absolute;
 }
 
 .list-notice {
@@ -286,6 +470,16 @@ defineExpose({ goBottom })
 @media (max-width: 600px) {
   .message-feed {
     padding-inline: var(--space-3);
+  }
+
+  .typing-row .avatar {
+    width: 30px;
+    height: 30px;
+    font-size: 12px;
+  }
+
+  .to-bottom {
+    right: var(--space-3);
   }
 }
 </style>

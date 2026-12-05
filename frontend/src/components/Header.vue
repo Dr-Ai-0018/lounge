@@ -19,6 +19,10 @@ const awake = computed(() => props.room.state.typing.filter((id) => id !== props
 const status = computed(() => {
   const state = props.room.state
   if (!state.loaded) return state.connection === 'disconnected' ? '门暂时关着，正在重新连接' : '正在开门…'
+  if (awake.value.length) {
+    const who = names(awake.value.slice(0, 3))
+    return `${who}${awake.value.length > 3 ? '等人' : ''}正在输入…`
+  }
   const agents = state.members.filter((member) => member.kind === 'agent').map((member) => member.id)
   const humans = state.members
     .filter((member) => member.kind === 'human' && member.id !== state.me && state.online.includes(member.id))
@@ -66,7 +70,11 @@ onBeforeUnmount(() => { open.value = false })
       <span class="lamp" :class="{ lit: room.state.loaded, glowing: awake.length > 0 }" aria-hidden="true" />
       <div class="room-text">
         <h1>{{ room.roomName.value }}</h1>
-        <p role="status">{{ status }}</p>
+        <div aria-live="polite">
+          <Transition name="status" mode="out-in">
+            <p :key="status" :class="{ busy: awake.length > 0 }">{{ status }}</p>
+          </Transition>
+        </div>
       </div>
     </div>
     <div class="members">
@@ -158,6 +166,25 @@ h1 {
   font-size: 17px;
   font-weight: 600;
   line-height: 1.35;
+}
+
+.room-text p.busy {
+  color: var(--accent);
+}
+
+.status-enter-active,
+.status-leave-active {
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.status-enter-from {
+  opacity: 0;
+  transform: translateY(4px);
+}
+
+.status-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
 }
 
 .room-text p {

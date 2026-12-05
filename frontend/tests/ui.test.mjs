@@ -92,3 +92,14 @@ test('time labels say today, yesterday, a date, or a dated year', () => {
   assert.equal(timeline.timeLabel(new Date(2026, 11, 1, 21, 0), now), '12月1日 21:00')
   assert.equal(timeline.timeLabel(new Date(2025, 11, 1, 21, 0), now), '2025年12月1日 21:00')
 })
+
+test('streaming tails hide markup that is not closed yet', () => {
+  assert.equal(markdown.tidyPartial('hello **wor'), 'hello ')
+  assert.equal(markdown.tidyPartial('hello **world**'), 'hello **world**')
+  assert.equal(markdown.tidyPartial('run `ls'), 'run ')
+  assert.equal(markdown.tidyPartial('list:\n\n-'), 'list:\n\n')
+  assert.equal(markdown.tidyPartial('done\n``'), 'done\n')
+  assert.equal(markdown.tidyPartial('```js\nconst a = `x'), '```js\nconst a = `x')
+  assert.equal(markdown.tidyPartial('```js\nx\n``'), '```js\nx\n')
+  assert.equal(markdown.tidyPartial('```js\nx\n```'), '```js\nx\n```')
+})

@@ -4,7 +4,6 @@ import type { Member } from '../lib/protocol'
 import type { RoomStore } from '../stores/room'
 import { summary } from '../lib/presentation'
 import MentionPicker from './MentionPicker.vue'
-import TypingBar from './TypingBar.vue'
 
 const props = defineProps<{ room: RoomStore }>()
 const emit = defineEmits<{ sent: [] }>()
@@ -161,7 +160,6 @@ onBeforeUnmount(stopTyping)
 
 <template>
   <footer class="composer">
-    <TypingBar :room="room" />
     <div v-if="room.state.replyTo" class="reply-preview">
       <div>
         <strong>回复 {{ room.member(room.state.replyTo.author).display_name }}</strong>

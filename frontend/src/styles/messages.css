@@ -86,8 +86,39 @@
   background: color-mix(in srgb, var(--bubble) 70%, transparent);
 }
 
+/* Jumping to a quoted message: the bubble glows like a lamp turned up, then settles. */
 .message-row.active .bubble {
-  box-shadow: 0 0 0 2px var(--accent-strong), var(--shadow);
+  animation: lamp-flash 1.4s ease-out both;
+}
+
+@keyframes lamp-flash {
+  0%,
+  25% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--lamp) 70%, transparent), 0 0 24px 6px color-mix(in srgb, var(--lamp) 40%, transparent); }
+  100% { box-shadow: 0 0 0 0 transparent, var(--shadow); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message-row.active .bubble {
+    box-shadow: 0 0 0 2px var(--accent-strong), var(--shadow);
+  }
+}
+
+/* Entrances: others' messages pop up from below; your own rise out of the composer. */
+.message-row.enter {
+  animation: message-in 0.24s cubic-bezier(0.2, 0.9, 0.3, 1.15) both;
+}
+
+.message-row.enter-own .bubble-line {
+  transform-origin: 100% 100%;
+  animation: message-rise 0.26s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+@keyframes message-in {
+  from { opacity: 0; transform: translateY(10px); }
+}
+
+@keyframes message-rise {
+  from { opacity: 0; transform: translateY(22px) scale(0.96); }
 }
 
 /* Actions: hidden until hover, keyboard focus or long-press. */
@@ -319,7 +350,9 @@
 }
 
 /* A soft caret at the end of a streaming reply. */
-.draft .md > :last-child::after {
+.draft .md > p:last-child::after,
+.draft .md > :is(ul, ol):last-child > li:last-child::after,
+.draft .md > blockquote:last-child > :last-child::after {
   content: "";
   display: inline-block;
   width: 7px;
@@ -330,7 +363,9 @@
   vertical-align: middle;
 }
 
-.can-animate.draft .md > :last-child::after {
+.can-animate.draft .md > p:last-child::after,
+.draft .md > :is(ul, ol):last-child > li:last-child::after,
+.draft .md > blockquote:last-child > :last-child::after {
   animation: caret-breathe 1.2s ease-in-out infinite;
 }
 

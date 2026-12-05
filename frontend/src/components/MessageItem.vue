@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { initials, memberColor, summary } from '../lib/presentation'
 import { renderMarkdown } from '../lib/markdown'
 import type { GroupPosition } from '../lib/timeline'
@@ -19,7 +19,34 @@ const emit = defineEmits<{
 const author = computed(() => props.room.member(props.row.author))
 const own = computed(() => props.row.author === props.room.state.me)
 const leads = computed(() => props.position === 'single' || props.position === 'first')
-const html = computed(() => renderMarkdown(props.row.body, props.room.state.members))
+const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+// New rows slide in; rows from a snapshot or history page, or drawn while the tab is hidden, don't.
+const entering = !props.room.isSettled(props.row.key) && !document.hidden && !reduced
+
+// Streamed text is revealed a little every frame instead of in network-sized lumps. Each frame
+// drains a share of the backlog, so a big chunk catches up quickly and a trickle stays smooth.
+const shown = ref(props.row.draft && !reduced ? 0 : props.row.body.length)
+let frame = 0
+function reveal() {
+  const body = props.row.body
+  const backlog = body.length - shown.value
+  if (backlog <= 0) {
+    frame = 0
+    return
+  }
+  let next = shown.value + Math.max(1, Math.ceil(backlog / 10))
+  // Never cut a surrogate pair in half.
+  if (next < body.length && /[\uD800-\uDBFF]/.test(body[next - 1]!)) next++
+  shown.value = next
+  frame = requestAnimationFrame(reveal)
+}
+watch(() => props.row.body, (body) => {
+  if (reduced || document.hidden) shown.value = body.length
+  else if (!frame) frame = requestAnimationFrame(reveal)
+}, { immediate: true })
+const visibleBody = computed(() => shown.value >= props.row.body.length ? props.row.body : props.row.body.slice(0, shown.value))
+const revealing = computed(() => props.row.draft || shown.value < props.row.body.length)
+const html = computed(() => renderMarkdown(visibleBody.value, props.room.state.members, revealing.value))
 const quoted = computed(() => props.row.reply_to === null ? undefined : props.room.message(props.row.reply_to))
 const time = computed(() => new Date(props.row.created_at).toLocaleTimeString('zh-CN', {
   hour: '2-digit',
@@ -66,6 +93,7 @@ function reply() {
 }
 
 onBeforeUnmount(() => {
+  cancelAnimationFrame(frame)
   clearTimeout(pressTimer)
   clearTimeout(copiedTimer)
 })
@@ -77,7 +105,9 @@ onBeforeUnmount(() => {
     class="message-row"
     :class="[`pos-${position}`, {
       own,
-      draft: row.draft,
+      draft: revealing,
+      enter: entering && !own,
+      'enter-own': entering && own,
       active,
       'show-actions': showActions,
       'can-animate': animate,

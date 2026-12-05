@@ -43,6 +43,24 @@ interface RenderEnv {
   members?: Member[]
 }
 
-export function renderMarkdown(body: string, members: Member[]): string {
-  return md.render(body, { members } satisfies RenderEnv)
+/**
+ * Trim the unfinished tail of a reply that is still streaming, so markup that will change
+ * meaning once it is closed (a lone `**`, an open backtick, a list marker being typed) does
+ * not flash as literal characters first.
+ */
+export function tidyPartial(text: string): string {
+  let out = text.replace(/(^|\n)[ \t]*(?:[-*+]|\d+[.)])?[ \t]*$/, '$1')
+  const fence = /^```/gm
+  const fences = out.match(fence)?.length ?? 0
+  // Inside a code block everything is literal, except a closing fence still arriving.
+  if (fences % 2 === 1) return out.replace(/\n`{1,3}$/, '\n')
+  out = out.replace(/(?<!`)`{1,2}$/, '')
+  const outside = out.replace(/```[\s\S]*?```/g, '')
+  if ((outside.match(/`/g)?.length ?? 0) % 2 === 1) out = out.slice(0, out.lastIndexOf('`'))
+  if ((outside.match(/\*\*/g)?.length ?? 0) % 2 === 1) out = out.slice(0, out.lastIndexOf('**'))
+  return out.replace(/(?<!\*)\*$/, '')
+}
+
+export function renderMarkdown(body: string, members: Member[], partial = false): string {
+  return md.render(partial ? tidyPartial(body) : body, { members } satisfies RenderEnv)
 }

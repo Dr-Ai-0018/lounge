@@ -32,6 +32,11 @@ export function createRoomStore() {
     historyVersion: 0,
     replyTo: null as Message | null,
   })
+  // A confirmed message keeps the key of the draft or pending row it replaces, so the list
+  // patches the same element in place instead of removing one bubble and adding another.
+  const aliases = reactive(new Map<number, string>())
+  // Rows that arrived with a snapshot or history page appear without an entrance animation.
+  const settled = new Set<string>()
   let historyTimer: ReturnType<typeof setTimeout> | undefined
   const acknowledgements = new Map<string, ReturnType<typeof setTimeout>>()
 
@@ -85,6 +90,14 @@ export function createRoomStore() {
       .sort((a, b) => a.id - b.id)
   }
 
+  function keyOf(message: Message) {
+    return aliases.get(message.id) ?? `message-${message.id}`
+  }
+
+  function settle(messages: Message[]) {
+    for (const message of messages) settled.add(keyOf(message))
+  }
+
   function receive(event: ServerEvent) {
     switch (event.type) {
       case 'snapshot':
@@ -93,6 +106,7 @@ export function createRoomStore() {
         state.members = event.members
         state.online = event.online
         state.typing = event.typing
+        settle(event.messages)
         state.messages = unique(event.messages)
         state.hasMore = event.has_more
         state.drafts = []
@@ -101,7 +115,10 @@ export function createRoomStore() {
         finishHistory()
         state.snapshotVersion++
         break
-      case 'message.created':
+      case 'message.created': {
+        const replaced = state.pending.find((item) => event.client_id && item.client_id === event.client_id)
+          ?? state.drafts.find((item) => event.run_id !== undefined && item.run_id === event.run_id)
+        if (replaced) aliases.set(event.message.id, replaced.key)
         clearAcknowledgement(event.client_id ?? undefined)
         state.pending = state.pending.filter((item) => item.client_id !== event.client_id)
         if (event.run_id !== undefined) {
@@ -109,6 +126,7 @@ export function createRoomStore() {
         }
         state.messages = unique([...state.messages, event.message])
         break
+      }
       case 'message.delta': {
         const draft = state.drafts.find((item) => item.run_id === event.run_id)
         if (draft) draft.body += event.text
@@ -135,6 +153,7 @@ export function createRoomStore() {
         state.online = event.online
         break
       case 'history':
+        settle(event.messages)
         state.messages = unique([...event.messages, ...state.messages])
         state.hasMore = event.has_more
         finishHistory()
@@ -158,7 +177,7 @@ export function createRoomStore() {
   const rows = computed<ChatRow[]>(() => [
     ...state.messages.map((message) => ({
       ...message,
-      key: `message-${message.id}`,
+      key: keyOf(message),
     })),
     ...state.pending,
     ...state.drafts,
@@ -232,6 +251,7 @@ export function createRoomStore() {
     roomName,
     member,
     message: (id: number) => messageMap.value.get(id),
+    isSettled: (key: string) => settled.has(key),
     send,
     retry,
     loadHistory,
