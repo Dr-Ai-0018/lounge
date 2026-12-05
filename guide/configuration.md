@@ -64,3 +64,16 @@ two processes resuming the same session will fight over its transcript.
 | --- | --- |
 | `LOUNGE_CONFIG` | config path when `--config` is not given |
 | `LOUNGE_TOKEN` | optional shared secret; clients must connect with `/ws?token=...` |
+
+## Importing history
+
+To start the room with an earlier conversation, convert it to JSONL — one object per line
+with `author` (a member id), `body`, and optionally `created_at` (ISO 8601 with a timezone
+offset) — and run:
+
+```sh
+uv run --project backend lounge --config path/to/lounge.toml import history.jsonl
+```
+
+The whole file is validated before anything is written. Imported messages are appended in
+file order, marked `meta.imported`, and wake nobody.

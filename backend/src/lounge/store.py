@@ -115,8 +115,9 @@ class Store:
         body: str,
         reply_to: int | None = None,
         meta: dict[str, Any] | None = None,
+        created_at: str | None = None,
     ) -> Message:
-        created_at = utcnow()
+        created_at = created_at or utcnow()
         meta_json = json.dumps(meta or {}, ensure_ascii=False)
 
         def op(db: sqlite3.Connection) -> Message:

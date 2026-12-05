@@ -16,6 +16,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("check", help="validate the config and exit")
     serve = sub.add_parser("serve", help="run the server")
     serve.add_argument("--log-level", default="info")
+    imp = sub.add_parser("import", help="append messages from a JSONL file (wakes nobody)")
+    imp.add_argument("file", help='one JSON object per line: {"author", "body", "created_at"?}')
     args = parser.parse_args(argv)
 
     try:
@@ -26,6 +28,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "check":
         print(f"config ok: {len(config.members)} members, data in {config.server.data_dir}")
+        return 0
+
+    if args.command == "import":
+        from .importer import ImportError_, import_jsonl
+
+        try:
+            count = import_jsonl(config, args.file)
+        except ImportError_ as exc:
+            print(f"lounge: {exc}", file=sys.stderr)
+            return 1
+        print(f"imported {count} messages")
         return 0
 
     import uvicorn
