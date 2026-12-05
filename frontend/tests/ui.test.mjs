@@ -103,3 +103,9 @@ test('streaming tails hide markup that is not closed yet', () => {
   assert.equal(markdown.tidyPartial('```js\nx\n``'), '```js\nx\n')
   assert.equal(markdown.tidyPartial('```js\nx\n```'), '```js\nx\n```')
 })
+
+test('a new local day always starts a separator, and trailing imported history is closed', () => {
+  const late = { key: 'a', id: 1, author: 'alex', created_at: new Date(2026, 0, 1, 23, 59).toISOString(), meta: { imported: true } }
+  const early = { key: 'b', id: 2, author: 'alex', created_at: new Date(2026, 0, 2, 0, 1).toISOString(), meta: { imported: true } }
+  assert.deepEqual(kinds(timeline.buildTimeline([late, early], text, (id) => id)), ['IMPORT', 'time', 'a:single', 'time', 'b:single', 'MOVED IN'])
+})

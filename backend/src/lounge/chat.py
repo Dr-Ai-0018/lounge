@@ -50,8 +50,7 @@ class ChatService:
     ) -> None:
         if self.config.member(author) is None:
             raise ChatError(f"unknown author {author!r}")
-        if emoji not in self.config.room.reactions:
-            raise ChatError("emoji is not in room.reactions")
+        emoji = self._allowed_emoji(emoji)
         try:
             reactions = await self.store.react(message_id, author, emoji, toggle=toggle)
         except ValueError as exc:
@@ -60,6 +59,15 @@ class ChatService:
             self.hub.broadcast(
                 {"type": "reaction.updated", "message_id": message_id, "reactions": reactions}
             )
+
+    def _allowed_emoji(self, emoji: str) -> str:
+        # Agents often drop or add the emoji variation selector (U+FE0F): "❤" vs "❤️".
+        allowed = self.config.room.reactions
+        bare = emoji.replace("\ufe0f", "")
+        for candidate in (emoji, bare, bare + "\ufe0f"):
+            if candidate in allowed:
+                return candidate
+        raise ChatError("emoji is not in room.reactions")
 
     async def post(
         self,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import type { RoomStore } from '../stores/room'
 import { initials, memberColor } from '../lib/presentation'
 
@@ -20,8 +20,11 @@ const status = computed(() => {
   const state = props.room.state
   if (!state.loaded) return state.connection === 'disconnected' ? '门暂时关着，正在重新连接' : '正在开门…'
   if (awake.value.length) {
-    const who = names(awake.value.slice(0, 3))
-    return `${who}${awake.value.length > 3 ? '等人' : ''}正在输入…`
+    const thinking = awake.value.filter((id) => state.activity[id] === 'thinking')
+    const typing = awake.value.filter((id) => state.activity[id] !== 'thinking')
+    const say = (ids: string[], verb: string) => `${names(ids.slice(0, 3))}${ids.length > 3 ? '等人' : ''}${verb}`
+    return [typing.length && say(typing, '正在输入…'), thinking.length && say(thinking, '在想…')]
+      .filter(Boolean).join(' · ')
   }
   const agents = state.members.filter((member) => member.kind === 'agent').map((member) => member.id)
   const humans = state.members
@@ -34,7 +37,8 @@ const status = computed(() => {
 })
 
 function presence(id: string, kind: string): string {
-  if (props.room.state.typing.includes(id)) return '正在忙着回话'
+  if (props.room.state.activity[id] === 'thinking') return '在想…'
+  if (props.room.state.typing.includes(id)) return '正在输入…'
   if (kind === 'agent') return 'AI 伙伴'
   return props.room.state.online.includes(id) ? '在线' : '不在'
 }
@@ -51,17 +55,20 @@ function onKey(event: KeyboardEvent) {
   }
 }
 
-watch(open, (value) => {
-  if (value) {
-    document.addEventListener('pointerdown', onDocument)
-    document.addEventListener('keydown', onKey)
-  } else {
-    document.removeEventListener('pointerdown', onDocument)
-    document.removeEventListener('keydown', onKey)
-  }
+function unlisten() {
+  document.removeEventListener('pointerdown', onDocument)
+  document.removeEventListener('keydown', onKey)
+}
+
+watch(open, async (value) => {
+  if (!value) return unlisten()
+  document.addEventListener('pointerdown', onDocument)
+  document.addEventListener('keydown', onKey)
+  await nextTick()
+  panel.value?.focus()
 })
 watch(() => props.room.roomName.value, (name) => { document.title = name }, { immediate: true })
-onBeforeUnmount(() => { open.value = false })
+onBeforeUnmount(unlisten)
 </script>
 
 <template>
@@ -94,7 +101,7 @@ onBeforeUnmount(() => { open.value = false })
           aria-hidden="true"
         >{{ initials(member.display_name) }}</span>
       </button>
-      <div v-if="open" id="member-panel" ref="panel" class="member-panel" role="dialog" aria-label="成员">
+      <div v-if="open" id="member-panel" ref="panel" class="member-panel" role="dialog" aria-label="成员" tabindex="-1">
         <p class="panel-title">{{ room.roomName.value }}里的人</p>
         <ul>
           <li v-for="member in room.state.members" :key="member.id" :style="{ '--member-color': memberColor(member) }">
@@ -224,6 +231,7 @@ h1 {
 }
 
 .member-panel {
+  outline: none;
   position: absolute;
   top: calc(100% + 8px);
   right: 0;

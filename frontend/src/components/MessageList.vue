@@ -42,7 +42,7 @@ const typers = computed(() => {
   const streaming = new Set(rows.value.filter((row) => row.draft).map((row) => row.author))
   return props.room.state.typing
     .filter((id) => id !== props.room.state.me && !streaming.has(id))
-    .map((id) => props.room.member(id))
+    .map((id) => ({ member: props.room.member(id), thinking: props.room.state.activity[id] === 'thinking' }))
 })
 
 const timeline = computed(() => {
@@ -76,7 +76,7 @@ watch(() => ({
   history: props.room.state.historyVersion,
   signature: rows.value.map((row) => `${row.key}:${row.body}:${row.delivery}`).join('\0'),
   tail: rows.value.at(-1)?.key,
-  typers: typers.value.map((member) => member.id).join(','),
+  typers: typers.value.map((typer) => typer.member.id).join(','),
 }), async (value, previous) => {
   const element = scroller.value
   if (!element) return
@@ -235,11 +235,12 @@ defineExpose({ goBottom })
           </template>
         </template>
         <TransitionGroup name="typing" tag="div" class="typing-rows">
-          <div v-for="member in typers" :key="member.id" class="typing-row" :style="{ '--member-color': memberColor(member) }">
+          <div v-for="{ member, thinking } in typers" :key="member.id" class="typing-row" :class="{ thinking }" :style="{ '--member-color': memberColor(member) }">
             <span class="avatar" aria-hidden="true">{{ initials(member.display_name) }}</span>
-            <span class="typing-bubble" role="img" :aria-label="`${member.display_name}正在输入`">
+            <span class="typing-bubble" role="img" :aria-label="`${member.display_name}${thinking ? '在想' : '正在输入'}`">
               <i /><i /><i />
             </span>
+            <span v-if="thinking" class="typing-note" aria-hidden="true">在想…</span>
           </div>
         </TransitionGroup>
       </div>
@@ -434,6 +435,25 @@ defineExpose({ goBottom })
 
 .typing-bubble i:nth-child(2) { animation-delay: 0.15s; }
 .typing-bubble i:nth-child(3) { animation-delay: 0.3s; }
+
+/* Thinking: the dots glow slowly, like a lamp breathing, instead of bouncing. */
+.typing-row.thinking .typing-bubble i {
+  background: var(--accent-strong);
+  animation: thinking-dot 1.8s ease-in-out infinite;
+}
+
+.typing-row.thinking .typing-bubble i:nth-child(2) { animation-delay: 0.3s; }
+.typing-row.thinking .typing-bubble i:nth-child(3) { animation-delay: 0.6s; }
+
+.typing-note {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+@keyframes thinking-dot {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 0.85; }
+}
 
 @keyframes typing-dot {
   0%, 60%, 100% { opacity: 0.35; transform: translateY(0); }

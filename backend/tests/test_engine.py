@@ -443,3 +443,14 @@ async def test_activity_clears_if_stream_fails_after_visible_delta(tmp_path):
     assert await bodies(store) == [("alex", "hi @willow")]
     assert engine.hub.typing() == []
     store.close()
+
+
+async def test_agent_reaction_tolerates_missing_variation_selector(tmp_path):
+    willow = Scripted(always("[[react:❤]]"))
+    config, store, chat, engine, rec = make(tmp_path, {"willow": willow})
+    await store.add_message("alex", "love this")
+    await engine._wake(config.member("willow"), "human")
+    await engine.idle()
+    (message,) = await store.messages_after(0)
+    assert message.reactions == {"❤️": ["willow"]}
+    store.close()

@@ -67,7 +67,8 @@ export function buildTimeline<R extends TimelineRow>(
 
     if (stored) {
       const at = Date.parse(row.created_at)
-      if (Number.isFinite(at) && (lastTime === undefined || at - lastTime >= TIME_GAP_MS)) {
+      const newDay = lastTime !== undefined && new Date(at).toDateString() !== new Date(lastTime).toDateString()
+      if (Number.isFinite(at) && (lastTime === undefined || newDay || at - lastTime >= TIME_GAP_MS)) {
         closeGroup()
         items.push({ kind: 'time', key: `time-${row.key}`, label: timeLabel(new Date(at), now) })
       }
@@ -88,6 +89,9 @@ export function buildTimeline<R extends TimelineRow>(
       items.push({ kind: 'system', key: `end-${row.key}`, text: text.roundEnd(authorName(row.author)) })
     }
     previous = row
+  }
+  if (previous?.meta.imported === true) {
+    items.push({ kind: 'system', key: 'import-end-tail', text: text.importEnd })
   }
   return items
 }

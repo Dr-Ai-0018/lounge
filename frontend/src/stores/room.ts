@@ -1,5 +1,5 @@
 import { computed, reactive } from 'vue'
-import type { Member, Message, Room, RunId, ServerEvent } from '../lib/protocol'
+import type { Activity, Member, Message, Room, RunId, ServerEvent } from '../lib/protocol'
 import { createRoomSocket } from '../lib/socket'
 import type { ConnectionState } from '../lib/socket'
 
@@ -22,6 +22,7 @@ export function createRoomStore() {
     members: [] as Member[],
     online: [] as string[],
     typing: [] as string[],
+    activity: {} as Record<string, Activity>,
     messages: [] as Message[],
     pending: [] as ChatRow[],
     drafts: [] as ChatRow[],
@@ -47,6 +48,7 @@ export function createRoomStore() {
       if (connection === 'disconnected') {
         state.online = []
         state.typing = []
+        state.activity = {}
         finishHistory()
         for (const pending of state.pending) {
           if (pending.delivery === 'sending') {
@@ -106,6 +108,7 @@ export function createRoomStore() {
         state.members = event.members
         state.online = event.online
         state.typing = event.typing
+        state.activity = event.activity ?? {}
         settle(event.messages)
         state.messages = unique(event.messages)
         state.hasMore = event.has_more
@@ -152,6 +155,14 @@ export function createRoomStore() {
       case 'presence':
         state.online = event.online
         break
+      case 'activity':
+        state.activity = event.members
+        break
+      case 'reaction.updated': {
+        const index = state.messages.findIndex((message) => message.id === event.message_id)
+        if (index >= 0) state.messages[index] = { ...state.messages[index]!, reactions: event.reactions }
+        break
+      }
       case 'history':
         settle(event.messages)
         state.messages = unique([...event.messages, ...state.messages])
@@ -255,6 +266,11 @@ export function createRoomStore() {
     send,
     retry,
     loadHistory,
+    react: (messageId: number, emoji: string) => socket.send({
+      type: 'reaction.toggle',
+      message_id: messageId,
+      emoji,
+    }),
     setTyping: (on: boolean) => socket.send({
       type: 'typing',
       on,

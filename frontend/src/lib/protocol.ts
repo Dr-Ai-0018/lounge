@@ -23,7 +23,11 @@ export interface Message {
     imported?: boolean
     [key: string]: unknown
   }
+  /** emoji → member ids, in reaction order. Older servers omit it. */
+  reactions?: Record<string, string[]>
 }
+
+export type Activity = 'thinking' | 'typing'
 
 // The current wake engine uses integer database ids; the guide leaves this type open.
 export type RunId = number | string
@@ -36,6 +40,7 @@ export type ServerEvent =
       members: Member[]
       online: string[]
       typing: string[]
+      activity?: Record<string, Activity>
       messages: Message[]
       has_more: boolean
     }
@@ -65,6 +70,15 @@ export type ServerEvent =
       online: string[]
     }
   | {
+      type: 'activity'
+      members: Record<string, Activity>
+    }
+  | {
+      type: 'reaction.updated'
+      message_id: number
+      reactions: Record<string, string[]>
+    }
+  | {
       type: 'history'
       messages: Message[]
       has_more: boolean
@@ -91,6 +105,11 @@ export type ClientEvent =
       type: 'history.before'
       before_id: number
     }
+  | {
+      type: 'reaction.toggle'
+      message_id: number
+      emoji: string
+    }
 
 function object(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -109,6 +128,15 @@ function message(value: unknown): value is Message {
     && typeof value.created_at === 'string'
     && Number.isFinite(Date.parse(value.created_at))
     && object(value.meta)
+    && (value.reactions === undefined || reactions(value.reactions))
+}
+
+function reactions(value: unknown): value is Record<string, string[]> {
+  return object(value) && Object.values(value).every(strings)
+}
+
+function activity(value: unknown): value is Record<string, Activity> {
+  return object(value) && Object.values(value).every((state) => state === 'thinking' || state === 'typing')
 }
 
 function messages(value: unknown): value is Message[] {
@@ -140,7 +168,8 @@ export function parseServerEvent(raw: string): ServerEvent | null {
         || !Array.isArray(value.members) || !value.members.every(member)
         || !strings(value.online) || !strings(value.typing)
         || !messages(value.messages) || typeof value.has_more !== 'boolean'
-        || (value.room !== undefined && !room(value.room))) return null
+        || (value.room !== undefined && !room(value.room))
+        || (value.activity !== undefined && !activity(value.activity))) return null
       break
     case 'message.created':
       if (!message(value.message)
@@ -159,6 +188,12 @@ export function parseServerEvent(raw: string): ServerEvent | null {
       break
     case 'presence':
       if (!strings(value.online)) return null
+      break
+    case 'activity':
+      if (!activity(value.members)) return null
+      break
+    case 'reaction.updated':
+      if (!Number.isInteger(value.message_id) || !reactions(value.reactions)) return null
       break
     case 'history':
       if (!messages(value.messages) || typeof value.has_more !== 'boolean') return null

@@ -55,8 +55,22 @@ const time = computed(() => new Date(props.row.created_at).toLocaleTimeString('z
 }))
 const fullTime = computed(() => new Date(props.row.created_at).toLocaleString('zh-CN'))
 const showActions = ref(false)
+const picking = ref(false)
+const choices = computed(() => props.room.state.room?.reactions ?? [])
+const reactions = computed(() => Object.entries(props.row.reactions ?? {}).filter(([, ids]) => ids.length))
+
+function reactionLabel(emoji: string, ids: string[]) {
+  const names = ids.map((id) => id === props.room.state.me ? '你' : props.room.member(id).display_name)
+  return `${names.join('、')}回应了 ${emoji}`
+}
+
+function react(emoji: string) {
+  picking.value = false
+  showActions.value = false
+  if (props.row.id !== null) props.room.react(props.row.id, emoji)
+}
 let pressTimer: ReturnType<typeof setTimeout> | undefined
-let copiedTimer: ReturnType<typeof setTimeout> | undefined
+const copyTimers = new Map<HTMLButtonElement, ReturnType<typeof setTimeout>>()
 
 // Long-press on touch screens reveals the action bar that hover reveals on desktop.
 function pressStart(event: PointerEvent) {
@@ -70,7 +84,17 @@ function pressEnd() {
 }
 
 function onFocusOut(event: FocusEvent) {
-  if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) showActions.value = false
+  if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) {
+    showActions.value = false
+    picking.value = false
+  }
+}
+
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && (picking.value || showActions.value)) {
+    picking.value = false
+    showActions.value = false
+  }
 }
 
 async function onBodyClick(event: MouseEvent) {
@@ -83,8 +107,11 @@ async function onBodyClick(event: MouseEvent) {
   } catch {
     button.textContent = '复制失败'
   }
-  clearTimeout(copiedTimer)
-  copiedTimer = setTimeout(() => { button.textContent = '复制' }, 1600)
+  clearTimeout(copyTimers.get(button))
+  copyTimers.set(button, setTimeout(() => {
+    button.textContent = '复制'
+    copyTimers.delete(button)
+  }, 1600))
 }
 
 function reply() {
@@ -95,7 +122,7 @@ function reply() {
 onBeforeUnmount(() => {
   cancelAnimationFrame(frame)
   clearTimeout(pressTimer)
-  clearTimeout(copiedTimer)
+  for (const timer of copyTimers.values()) clearTimeout(timer)
 })
 </script>
 
@@ -109,7 +136,7 @@ onBeforeUnmount(() => {
       enter: entering && !own,
       'enter-own': entering && own,
       active,
-      'show-actions': showActions,
+      'show-actions': showActions || picking,
       'can-animate': animate,
     }]"
     :style="{ '--member-color': memberColor(author) }"
@@ -122,6 +149,8 @@ onBeforeUnmount(() => {
     @pointerleave="pressEnd"
     @contextmenu="showActions && $event.preventDefault()"
     @focusout="onFocusOut"
+    @keydown="onKeydown"
+    @mouseleave="picking = false"
   >
     <div v-if="!own" class="avatar-slot">
       <span v-if="leads" class="avatar" aria-hidden="true">{{ initials(author.display_name) }}</span>
@@ -144,11 +173,41 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="row.id !== null" class="actions">
           <time :datetime="row.created_at" :title="fullTime">{{ time }}</time>
+          <button
+            v-if="choices.length"
+            class="action"
+            :aria-expanded="picking"
+            aria-label="添加表情回应"
+            title="回应"
+            @click="picking = !picking"
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.7" /><path d="M8.5 14c.8 1.2 2 1.8 3.5 1.8s2.7-.6 3.5-1.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" /><circle cx="9.3" cy="10" r="1.1" fill="currentColor" /><circle cx="14.7" cy="10" r="1.1" fill="currentColor" /></svg>
+          </button>
           <button class="action" :aria-label="`回复 ${author.display_name}`" title="回复" @click="reply">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M10 7 5 12l5 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" /><path d="M5.5 12H14a5 5 0 0 1 5 5v1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" /></svg>
           </button>
+          <Transition name="picker">
+            <div v-if="picking" class="reaction-picker" role="group" aria-label="选择表情">
+              <button v-for="emoji in choices" :key="emoji" class="pick" :aria-label="`回应 ${emoji}`" @click="react(emoji)">{{ emoji }}</button>
+            </div>
+          </Transition>
         </div>
       </div>
+      <TransitionGroup v-if="reactions.length" name="chip" tag="div" class="reactions">
+        <button
+          v-for="[emoji, ids] in reactions"
+          :key="emoji"
+          class="chip"
+          :class="{ mine: ids.includes(room.state.me) }"
+          :aria-pressed="ids.includes(room.state.me)"
+          :aria-label="reactionLabel(emoji, ids)"
+          :title="reactionLabel(emoji, ids)"
+          :disabled="!choices.includes(emoji)"
+          @click="react(emoji)"
+        >
+          <span class="chip-emoji">{{ emoji }}</span><span class="chip-count">{{ ids.length }}</span>
+        </button>
+      </TransitionGroup>
       <div v-if="row.delivery === 'queued' || row.delivery === 'sending'" class="delivery">
         {{ row.delivery === 'queued' ? '等连上就发' : '送出中…' }}
       </div>
