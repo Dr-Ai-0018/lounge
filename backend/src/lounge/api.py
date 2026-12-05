@@ -9,10 +9,12 @@ import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, status
+from fastapi.staticfiles import StaticFiles
 
 from .chat import ChatError, ChatService
 from .config import LoungeConfig
@@ -23,6 +25,8 @@ from .wake.engine import WakeEngine
 log = logging.getLogger(__name__)
 
 TOKEN_ENV = "LOUNGE_TOKEN"
+# backend/src/lounge/api.py -> <checkout>/frontend/dist
+SOURCE_DIST = Path(__file__).resolve().parents[3] / "frontend" / "dist"
 
 
 def origin_allowed(origin: str | None, host: str | None) -> bool:
@@ -167,5 +171,11 @@ def create_app(config: LoungeConfig) -> FastAPI:
 
     def send_error(client: Client, code: str, message: str, client_id: Any = None) -> None:
         client.push({"type": "error", "code": code, "message": message, "client_id": client_id})
+
+    static = config.server.static_dir or SOURCE_DIST
+    if (static / "index.html").is_file():
+        app.mount("/", StaticFiles(directory=static, html=True), name="frontend")
+    else:
+        log.info("no built frontend at %s; serving the API only", static)
 
     return app

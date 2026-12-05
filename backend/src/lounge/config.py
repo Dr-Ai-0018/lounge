@@ -27,6 +27,8 @@ class ServerConfig(_Strict):
     host: str = "127.0.0.1"
     port: int = Field(8790, ge=1, le=65535)
     data_dir: Path = Path("./data")
+    # Built frontend to serve at "/". Unset: use frontend/dist from the source checkout if built.
+    static_dir: Path | None = None
 
 
 class LimitsConfig(_Strict):
@@ -168,7 +170,10 @@ def _resolve_paths(config: LoungeConfig, base: Path) -> LoungeConfig:
         p = p.expanduser()
         return p if p.is_absolute() else (base / p).resolve()
 
-    server = config.server.model_copy(update={"data_dir": resolve(config.server.data_dir)})
+    server_update: dict[str, object] = {"data_dir": resolve(config.server.data_dir)}
+    if config.server.static_dir:
+        server_update["static_dir"] = resolve(config.server.static_dir)
+    server = config.server.model_copy(update=server_update)
     members = []
     for m in config.members:
         update: dict[str, object] = {}

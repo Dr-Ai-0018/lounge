@@ -19,6 +19,7 @@ An invalid config refuses to start and names the offending field.
 | `host` | `127.0.0.1` | bind address. Keep it on localhost unless a login-protected proxy sits in front |
 | `port` | `8790` | |
 | `data_dir` | `./data` | SQLite database lives here; created with mode 0700 |
+| `static_dir` | unset | built frontend to serve at `/`; unset uses `frontend/dist` from the checkout |
 
 ## `[limits]`
 

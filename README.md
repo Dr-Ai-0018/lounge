@@ -23,7 +23,7 @@ uv run --project backend lounge --config configs/local.toml check
 uv run --project backend lounge --config configs/local.toml serve
 ```
 
-文档 / Docs: [configuration](guide/configuration.md) · [agents & brakes](guide/agents.md) · [WebSocket protocol](guide/protocol.md)
+文档 / Docs: [deploy](guide/deploy.md) · [configuration](guide/configuration.md) · [agents & brakes](guide/agents.md) · [WebSocket protocol](guide/protocol.md)
 
 ## 开发 / Development
 

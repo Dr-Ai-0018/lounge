@@ -1,0 +1,20 @@
+# Example systemd unit. Copy to /etc/systemd/system/lounge.service and adjust paths/user.
+# The service user must be able to run your agents' CLIs and read their sessions.
+[Unit]
+Description=Lounge group chat
+After=network.target
+
+[Service]
+Type=simple
+User=lounge
+WorkingDirectory=/srv/lounge
+Environment=LOUNGE_CONFIG=/etc/lounge/lounge.toml
+# Optional shared secret for WebSocket clients:
+# EnvironmentFile=/etc/lounge/lounge.env
+ExecStart=/usr/local/bin/uv run --project /srv/lounge/backend --frozen lounge serve
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

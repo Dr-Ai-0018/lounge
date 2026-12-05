@@ -181,3 +181,19 @@ def test_agent_reply_end_to_end(tmp_path, monkeypatch):
         deltas = [e for e in seen if e["type"] == "message.delta"]
         assert deltas and all(d["run_id"] == ev["run_id"] for d in deltas)
         assert ev["message"]["body"] == "heard: hello agent"
+
+
+def test_serves_built_frontend(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOUNGE_TOKEN", raising=False)
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<title>Lounge</title>")
+    (dist / "assets" / "app.js").write_text("console.log(1)")
+    data = make_config(tmp_path).model_dump()
+    data["server"]["static_dir"] = str(dist)
+    with TestClient(create_app(LoungeConfig.model_validate(data))) as c:
+        assert "Lounge" in c.get("/").text
+        assert c.get("/assets/app.js").status_code == 200
+        assert c.get("/api/health").json() == {"ok": True}
+        with c.websocket_connect("/ws") as ws:
+            assert ws.receive_json()["type"] == "snapshot"
