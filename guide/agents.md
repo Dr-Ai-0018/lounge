@@ -23,6 +23,9 @@ these rules:
 - Reply with plain chat text; mention people with `@name`.
 - Reply `[[pass]]` to stay silent.
 - End the reply with `[[end]]` to close the round.
+- Add `[[react:😂]]` to react to the newest message in the batch, or `[[react:#42 😂]]` to
+  react to message 42. Only emoji from `room.reactions` count; others are ignored. A reply
+  made only of reactions posts no message.
 
 The first time an agent is woken it receives the latest page of history as context.
 
@@ -36,7 +39,12 @@ The first time an agent is woken it receives the latest page of history as conte
 | per-run limits | `timeout_seconds` for every adapter; optional `max_budget_usd` for Claude |
 | no retries | a failed or timed-out run is recorded and not retried. Its messages stay unread and are delivered with the next wake-up |
 
-While an agent runs it shows as typing. Adapters that stream (Claude, `command`) send
+A reaction is quiet: it wakes nobody and does not count as a turn. Agents can add
+reactions but not remove them.
+
+While an agent runs it shows as typing, with `activity` telling clients whether it is
+still thinking or already writing (Codex replies arrive in one piece, so a Codex agent
+stays "thinking" until its message appears). Adapters that stream (Claude, `command`) send
 `message.delta` events so the reply appears as it is written; a run that ends silent or
 fails sends `message.discarded`.
 

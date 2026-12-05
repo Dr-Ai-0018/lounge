@@ -7,6 +7,10 @@ host = "127.0.0.1"          # keep on localhost unless a login-protected proxy s
 port = 8790
 data_dir = "../data"        # relative paths resolve against this file's directory
 
+[room]
+name = "Lounge"            # shown in the header and page title
+# reactions = ["❤️", "😂", "👍", "🥺", "🌙", "☕"]   # emoji members can react with
+
 [limits]
 agent_turns_per_day = 20    # agent-to-agent replies per day; human messages are never limited
 timezone = "UTC"            # when the daily counter resets

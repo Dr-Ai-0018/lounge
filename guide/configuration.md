@@ -21,6 +21,13 @@ An invalid config refuses to start and names the offending field.
 | `data_dir` | `./data` | SQLite database lives here; created with mode 0700 |
 | `static_dir` | unset | built frontend to serve at `/`; unset uses `frontend/dist` from the checkout |
 
+## `[room]`
+
+| key | default | meaning |
+| --- | --- | --- |
+| `name` | `Lounge` | shown in the page header and title |
+| `reactions` | `["❤️", "😂", "👍", "🥺", "🌙", "☕"]` | emoji members can react with, 1–12 entries, no duplicates |
+
 ## `[limits]`
 
 | key | default | meaning |
