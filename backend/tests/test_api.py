@@ -1,0 +1,156 @@
+import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from lounge.api import create_app, origin_allowed
+from lounge.config import LoungeConfig
+
+
+def make_config(tmp_path, page=3):
+    return LoungeConfig.model_validate(
+        {
+            "server": {"data_dir": str(tmp_path / "data")},
+            "limits": {"history_page_size": page, "max_message_chars": 50},
+            "members": [
+                {"id": "alex", "display_name": "Alex", "kind": "human"},
+                {
+                    "id": "willow",
+                    "display_name": "Willow",
+                    "kind": "agent",
+                    "adapter": {"type": "command", "argv": ["cat"]},
+                },
+            ],
+        }
+    )
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOUNGE_TOKEN", raising=False)
+    with TestClient(create_app(make_config(tmp_path))) as c:
+        yield c
+
+
+def recv_until(ws, kind):
+    while True:
+        event = ws.receive_json()
+        if event["type"] == kind:
+            return event
+
+
+def test_health(client):
+    assert client.get("/api/health").json() == {"ok": True}
+
+
+def test_snapshot_and_message_fanout(client):
+    with client.websocket_connect("/ws") as a, client.websocket_connect("/ws") as b:
+        snap = recv_until(a, "snapshot")
+        assert snap["me"] == "alex"
+        assert [m["id"] for m in snap["members"]] == ["alex", "willow"]
+        assert snap["messages"] == [] and snap["has_more"] is False
+        recv_until(b, "snapshot")
+
+        a.send_json({"type": "message.send", "body": "  hi @willow  ", "client_id": "c1"})
+        for ws in (a, b):
+            ev = recv_until(ws, "message.created")
+            assert ev["client_id"] == "c1"
+            assert ev["message"]["body"] == "hi @willow"
+            assert ev["message"]["author"] == "alex"
+            assert ev["message"]["meta"] == {"mentions": ["willow"]}
+
+
+def test_typing_broadcast(client):
+    with client.websocket_connect("/ws") as a, client.websocket_connect("/ws") as b:
+        recv_until(a, "snapshot")
+        recv_until(b, "snapshot")
+        a.send_json({"type": "typing", "on": True})
+        assert recv_until(b, "typing")["members"] == ["alex"]
+        a.send_json({"type": "message.send", "body": "done"})
+        assert recv_until(b, "typing")["members"] == []
+
+
+def test_rejections_keep_the_socket_open(client):
+    with client.websocket_connect("/ws") as ws:
+        recv_until(ws, "snapshot")
+        ws.send_json({"type": "message.send", "body": "   ", "client_id": "x"})
+        err = recv_until(ws, "error")
+        assert err["code"] == "rejected" and err["client_id"] == "x"
+        ws.send_json({"type": "message.send", "body": "y" * 51})
+        assert "longer than 50" in recv_until(ws, "error")["message"]
+        ws.send_json({"type": "message.send", "body": "z", "reply_to": 999})
+        assert "does not exist" in recv_until(ws, "error")["message"]
+        ws.send_json({"type": "nope"})
+        assert recv_until(ws, "error")["code"] == "bad_event"
+        ws.send_json(["not", "an", "object"])
+        assert recv_until(ws, "error")["code"] == "bad_event"
+        ws.send_json({"type": "message.send", "body": "still here"})
+        assert recv_until(ws, "message.created")["message"]["body"] == "still here"
+
+
+def test_history_paging_and_persistence(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOUNGE_TOKEN", raising=False)
+    cfg = make_config(tmp_path)
+    with TestClient(create_app(cfg)) as c, c.websocket_connect("/ws") as ws:
+        recv_until(ws, "snapshot")
+        for i in range(5):
+            ws.send_json({"type": "message.send", "body": f"m{i}"})
+            recv_until(ws, "message.created")
+
+    with TestClient(create_app(cfg)) as c, c.websocket_connect("/ws") as ws:
+        snap = recv_until(ws, "snapshot")
+        assert [m["body"] for m in snap["messages"]] == ["m2", "m3", "m4"]
+        assert snap["has_more"] is True
+        ws.send_json({"type": "history.before", "before_id": snap["messages"][0]["id"]})
+        hist = recv_until(ws, "history")
+        assert [m["body"] for m in hist["messages"]] == ["m0", "m1"]
+        assert hist["has_more"] is False
+
+
+def test_foreign_origin_is_rejected(client):
+    with (
+        pytest.raises(WebSocketDisconnect) as info,
+        client.websocket_connect("/ws", headers={"origin": "https://evil.example"}) as ws,
+    ):
+        ws.receive_json()
+    assert info.value.code == 1008
+    with client.websocket_connect("/ws", headers={"origin": "http://testserver"}) as ws:
+        assert recv_until(ws, "snapshot")["me"] == "alex"
+
+
+@pytest.mark.parametrize(
+    ("origin", "host", "ok"),
+    [
+        (None, "localhost:8790", True),
+        ("http://localhost:8790", "localhost:8790", True),
+        ("http://LOCALHOST:8790", "localhost:8790", True),
+        ("http://localhost:8791", "localhost:8790", False),
+        ("http://localhost:8790.evil.example", "localhost:8790", False),
+        ("null", "localhost:8790", False),
+        ("http://localhost:8790", None, False),
+    ],
+)
+def test_origin_allowed(origin, host, ok):
+    assert origin_allowed(origin, host) is ok
+
+
+def test_token_required_when_configured(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOUNGE_TOKEN", "s3cret")
+    with TestClient(create_app(make_config(tmp_path))) as c:
+        with pytest.raises(WebSocketDisconnect), c.websocket_connect("/ws?token=wrong") as ws:
+            ws.receive_json()
+        with c.websocket_connect("/ws?token=s3cret") as ws:
+            assert recv_until(ws, "snapshot")["me"] == "alex"
+
+
+def test_snapshot_is_always_the_first_frame(client):
+    with client.websocket_connect("/ws") as a:
+        assert a.receive_json()["type"] == "snapshot"
+        a.send_json({"type": "message.send", "body": "before b joins"})
+        recv_until(a, "message.created")
+        with client.websocket_connect("/ws") as b:
+            snap = b.receive_json()
+            assert snap["type"] == "snapshot"
+            assert [m["body"] for m in snap["messages"]] == ["before b joins"]
+            b.send_json({"type": "message.send", "body": "after"})
+            ev = recv_until(b, "message.created")
+            assert ev["message"]["body"] == "after"

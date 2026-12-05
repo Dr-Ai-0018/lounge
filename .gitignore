@@ -52,4 +52,4 @@ data/
 *.sqlite
 *.sqlite3
 configs/*
-!configs/example.yaml
+!configs/example.toml

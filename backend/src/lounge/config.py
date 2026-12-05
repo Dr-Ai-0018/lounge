@@ -1,0 +1,173 @@
+"""Load and validate the Lounge configuration file.
+
+The config is the only place where a deployment's people, agents, sessions and limits live;
+the code itself never names a specific member. Invalid configs are rejected at startup with
+a message pointing at the offending field.
+"""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from pathlib import Path
+from typing import Annotated, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+MEMBER_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,31}$"
+CONFIG_ENV = "LOUNGE_CONFIG"
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class ServerConfig(_Strict):
+    host: str = "127.0.0.1"
+    port: int = Field(8790, ge=1, le=65535)
+    data_dir: Path = Path("./data")
+
+
+class LimitsConfig(_Strict):
+    agent_turns_per_day: int = Field(20, ge=0)
+    timezone: str = "UTC"
+    history_page_size: int = Field(50, ge=1, le=500)
+    max_message_chars: int = Field(20000, ge=1)
+
+    @field_validator("timezone")
+    @classmethod
+    def _known_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"unknown timezone {value!r}") from exc
+        return value
+
+
+class _AdapterBase(_Strict):
+    timeout_seconds: int = Field(300, ge=5, le=3600)
+    extra_args: list[str] = Field(default_factory=list)
+
+
+class ClaudeCliAdapter(_AdapterBase):
+    type: Literal["claude_cli"]
+    session_id: str = Field(min_length=1)
+    executable: str = "claude"
+    max_budget_usd: float = Field(gt=0)
+    # Woken agents only chat by default; loosen per member if you trust the room.
+    allow_tools: bool = False
+
+
+class CodexCliAdapter(_AdapterBase):
+    type: Literal["codex_cli"]
+    session_id: str = Field(min_length=1)
+    executable: str = "codex"
+    profile: str | None = None
+    sandbox: Literal["read-only", "workspace-write"] = "read-only"
+
+
+class CommandAdapter(_AdapterBase):
+    """Run an arbitrary command: prompt on stdin, reply on stdout. Used for tests and scripts."""
+
+    type: Literal["command"]
+    argv: list[str] = Field(min_length=1)
+
+
+AdapterConfig = Annotated[
+    ClaudeCliAdapter | CodexCliAdapter | CommandAdapter, Field(discriminator="type")
+]
+
+
+class MemberConfig(_Strict):
+    id: str = Field(pattern=MEMBER_ID_PATTERN)
+    display_name: str = Field(min_length=1, max_length=64)
+    kind: Literal["human", "agent"]
+    color: str | None = Field(None, pattern=r"^#[0-9a-fA-F]{6}$")
+    persona_file: Path | None = None
+    adapter: AdapterConfig | None = None
+
+    @model_validator(mode="after")
+    def _adapter_matches_kind(self) -> MemberConfig:
+        if self.kind == "agent" and self.adapter is None:
+            raise ValueError(f"agent {self.id!r} needs an [members.adapter] table")
+        if self.kind == "human" and (self.adapter is not None or self.persona_file is not None):
+            raise ValueError(f"human {self.id!r} cannot have an adapter or persona_file")
+        return self
+
+
+class LoungeConfig(_Strict):
+    server: ServerConfig = Field(default_factory=ServerConfig)
+    limits: LimitsConfig = Field(default_factory=LimitsConfig)
+    members: list[MemberConfig] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _members_consistent(self) -> LoungeConfig:
+        ids = [m.id for m in self.members]
+        dupes = sorted({i for i in ids if ids.count(i) > 1})
+        if dupes:
+            raise ValueError(f"duplicate member ids: {', '.join(dupes)}")
+        humans = [m for m in self.members if m.kind == "human"]
+        # v1 has no login: whoever reaches the (localhost-only) server is the one human.
+        if len(humans) != 1:
+            raise ValueError(f"v1 needs exactly one human member, found {len(humans)}")
+        return self
+
+    @property
+    def human(self) -> MemberConfig:
+        return next(m for m in self.members if m.kind == "human")
+
+    @property
+    def agents(self) -> list[MemberConfig]:
+        return [m for m in self.members if m.kind == "agent"]
+
+    def member(self, member_id: str) -> MemberConfig | None:
+        return next((m for m in self.members if m.id == member_id), None)
+
+
+class ConfigError(Exception):
+    """Raised when the config file is missing, unreadable or invalid."""
+
+
+def _format_validation(exc: ValidationError) -> str:
+    lines = []
+    for err in exc.errors():
+        loc = ".".join(str(part) for part in err["loc"]) or "(root)"
+        lines.append(f"  {loc}: {err['msg']}")
+    return "\n".join(lines)
+
+
+def load_config(path: Path | str | None = None) -> LoungeConfig:
+    """Read the TOML config at `path` (or $LOUNGE_CONFIG) and validate it.
+
+    Relative paths inside the config (data_dir, persona_file) resolve against the
+    config file's directory so the service does not depend on its working directory.
+    """
+    raw_path = path if path is not None else os.environ.get(CONFIG_ENV)
+    if not raw_path:
+        raise ConfigError(f"no config file given; pass a path or set {CONFIG_ENV}")
+    config_path = Path(raw_path).expanduser().resolve()
+    try:
+        data = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise ConfigError(f"config file not found: {config_path}") from exc
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"config file is not valid TOML ({config_path}): {exc}") from exc
+    try:
+        config = LoungeConfig.model_validate(data)
+    except ValidationError as exc:
+        raise ConfigError(f"invalid config {config_path}:\n{_format_validation(exc)}") from exc
+    return _resolve_paths(config, config_path.parent)
+
+
+def _resolve_paths(config: LoungeConfig, base: Path) -> LoungeConfig:
+    def resolve(p: Path) -> Path:
+        p = p.expanduser()
+        return p if p.is_absolute() else (base / p).resolve()
+
+    server = config.server.model_copy(update={"data_dir": resolve(config.server.data_dir)})
+    members = [
+        m.model_copy(update={"persona_file": resolve(m.persona_file)}) if m.persona_file else m
+        for m in config.members
+    ]
+    return config.model_copy(update={"server": server, "members": members})

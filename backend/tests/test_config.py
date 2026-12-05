@@ -1,0 +1,66 @@
+from pathlib import Path
+
+import pytest
+
+from lounge.config import ConfigError, load_config
+
+REPO = Path(__file__).resolve().parents[2]
+EXAMPLE = REPO / "configs" / "example.toml"
+
+HUMAN = '[[members]]\nid = "h"\ndisplay_name = "H"\nkind = "human"\n'
+
+
+def write(tmp_path: Path, text: str) -> Path:
+    p = tmp_path / "lounge.toml"
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def test_example_config_is_valid():
+    cfg = load_config(EXAMPLE)
+    assert cfg.human.id == "alex"
+    assert [a.id for a in cfg.agents] == ["willow", "rowan"]
+    assert cfg.server.data_dir == (REPO / "data").resolve()
+    assert cfg.member("willow").persona_file == REPO / "configs" / "personas" / "willow.md"
+
+
+def test_missing_file_is_reported(tmp_path):
+    with pytest.raises(ConfigError, match="not found"):
+        load_config(tmp_path / "nope.toml")
+
+
+def test_env_var_is_required_without_path(monkeypatch):
+    monkeypatch.delenv("LOUNGE_CONFIG", raising=False)
+    with pytest.raises(ConfigError, match="LOUNGE_CONFIG"):
+        load_config()
+
+
+@pytest.mark.parametrize(
+    ("body", "fragment"),
+    [
+        (HUMAN + HUMAN.replace('"h"', '"h2"', 1), "exactly one human"),
+        (HUMAN + HUMAN, "duplicate member ids: h"),
+        (HUMAN + '[[members]]\nid = "a"\ndisplay_name = "A"\nkind = "agent"\n', "needs an"),
+        (
+            HUMAN + '[[members]]\nid = "Bad Id"\ndisplay_name = "B"\nkind = "human"\n',
+            "members.1.id",
+        ),
+        ('[limits]\ntimezone = "Mars/Base"\n' + HUMAN, "limits.timezone"),
+        ("[server]\nprot = 1\n" + HUMAN, "server.prot"),
+        (
+            HUMAN
+            + '[[members]]\nid = "a"\ndisplay_name = "A"\nkind = "agent"\n'
+            + '[members.adapter]\ntype = "claude_cli"\nsession_id = "x"\n',
+            "max_budget_usd",
+        ),
+    ],
+)
+def test_invalid_configs_point_at_the_field(tmp_path, body, fragment):
+    with pytest.raises(ConfigError) as info:
+        load_config(write(tmp_path, body))
+    assert fragment in str(info.value)
+
+
+def test_invalid_toml(tmp_path):
+    with pytest.raises(ConfigError, match="not valid TOML"):
+        load_config(write(tmp_path, "[[members]\n"))

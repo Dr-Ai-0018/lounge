@@ -1,0 +1,165 @@
+"""HTTP and WebSocket surface. The wire protocol is documented in guide/protocol.md."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hmac
+import logging
+import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, status
+
+from .chat import ChatError, ChatService
+from .config import LoungeConfig
+from .hub import HUMAN_TYPING_TTL, Client, Hub
+from .store import Store
+
+log = logging.getLogger(__name__)
+
+TOKEN_ENV = "LOUNGE_TOKEN"
+
+
+def origin_allowed(origin: str | None, host: str | None) -> bool:
+    """Reject cross-site WebSocket hijacking: a browser page from another site must not be
+    able to talk to a lounge on localhost. Browsers always send Origin on WebSocket
+    handshakes; non-browser clients (tests, scripts) may omit it."""
+    if origin is None:
+        return True
+    if not host:
+        return False
+    return urlsplit(origin).netloc.lower() == host.lower()
+
+
+def token_ok(expected: str | None, given: str | None) -> bool:
+    if not expected:
+        return True
+    return given is not None and hmac.compare_digest(expected.encode(), given.encode())
+
+
+def member_view(config: LoungeConfig) -> list[dict[str, Any]]:
+    return [
+        {"id": m.id, "display_name": m.display_name, "kind": m.kind, "color": m.color}
+        for m in config.members
+    ]
+
+
+def create_app(config: LoungeConfig) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        store = Store(config.server.data_dir)
+        stale = await store.mark_stale_runs()
+        if stale:
+            log.warning("marked %d wake runs left over from a previous crash as interrupted", stale)
+        hub = Hub()
+        app.state.store = store
+        app.state.hub = hub
+        app.state.chat = ChatService(config, store, hub)
+        try:
+            yield
+        finally:
+            hub.close()
+            store.close()
+
+    app = FastAPI(title="Lounge", lifespan=lifespan, docs_url=None, redoc_url=None)
+
+    @app.get("/api/health")
+    async def health() -> dict[str, bool]:
+        return {"ok": True}
+
+    @app.websocket("/ws")
+    async def ws_endpoint(ws: WebSocket) -> None:
+        if not origin_allowed(ws.headers.get("origin"), ws.headers.get("host")):
+            log.warning("rejected websocket from origin %r", ws.headers.get("origin"))
+            await ws.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
+        if not token_ok(os.environ.get(TOKEN_ENV), ws.query_params.get("token")):
+            await ws.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
+
+        hub: Hub = app.state.hub
+        store: Store = app.state.store
+        me = config.human.id
+        page = config.limits.history_page_size
+
+        await ws.accept()
+        # Register first so nothing that happens from here on is missed; the client's queue
+        # holds those events until the snapshot below has been sent.
+        client = hub.join(ws, me)
+        writer: asyncio.Task[None] | None = None
+        try:
+            recent = await store.messages_before(None, page + 1)
+            shown = recent[-page:]
+            snapshot = {
+                "type": "snapshot",
+                "me": me,
+                "members": member_view(config),
+                "online": hub.online(),
+                "typing": hub.typing(),
+                "messages": [m.to_dict() for m in shown],
+                "has_more": len(recent) > page,
+            }
+            writer = asyncio.create_task(client.pump(snapshot, shown[-1].id if shown else 0))
+            while not client.dead:
+                event = await ws.receive_json()
+                await handle_client_event(client, event, me)
+        except WebSocketDisconnect:
+            pass
+        except ValueError:
+            # receive_json raises on non-JSON frames; treat it as a broken client.
+            with contextlib.suppress(Exception):
+                await ws.close(code=status.WS_1003_UNSUPPORTED_DATA)
+        finally:
+            hub.leave(client)
+            if writer is not None:
+                writer.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await writer
+
+    async def handle_client_event(client: Client, event: Any, me: str) -> None:
+        hub: Hub = app.state.hub
+        chat: ChatService = app.state.chat
+        store: Store = app.state.store
+        if not isinstance(event, dict):
+            send_error(client, "bad_event", "event must be a JSON object")
+            return
+        kind = event.get("type")
+        if kind == "message.send":
+            body, reply_to = event.get("body"), event.get("reply_to")
+            if not isinstance(body, str) or not (reply_to is None or type(reply_to) is int):
+                send_error(client, "bad_event", "message.send needs a string body")
+                return
+            hub.set_typing(me, False)
+            try:
+                await chat.post(
+                    me, body, reply_to, extra_event={"client_id": event.get("client_id")}
+                )
+            except ChatError as exc:
+                send_error(client, "rejected", str(exc), event.get("client_id"))
+        elif kind == "typing":
+            hub.set_typing(me, bool(event.get("on")), ttl=HUMAN_TYPING_TTL)
+        elif kind == "history.before":
+            before = event.get("before_id")
+            if type(before) is not int:
+                send_error(client, "bad_event", "history.before needs an integer before_id")
+                return
+            page = config.limits.history_page_size
+            rows = await store.messages_before(before, page + 1)
+            client.push(
+                {
+                    "type": "history",
+                    "messages": [m.to_dict() for m in rows[-page:]],
+                    "has_more": len(rows) > page,
+                }
+            )
+        else:
+            send_error(client, "bad_event", f"unknown event type {kind!r}")
+
+    def send_error(client: Client, code: str, message: str, client_id: Any = None) -> None:
+        client.push({"type": "error", "code": code, "message": message, "client_id": client_id})
+
+    return app

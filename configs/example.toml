@@ -1,0 +1,46 @@
+# Lounge example configuration.
+# Copy to a private location (e.g. configs/local.toml, which git ignores) and point
+# LOUNGE_CONFIG at it. Never commit real session ids, personas or chat data.
+
+[server]
+host = "127.0.0.1"          # keep on localhost unless a login-protected proxy sits in front
+port = 8790
+data_dir = "../data"        # relative paths resolve against this file's directory
+
+[limits]
+agent_turns_per_day = 20    # agent-to-agent replies per day; human messages are never limited
+timezone = "UTC"            # when the daily counter resets
+history_page_size = 50
+max_message_chars = 20000
+
+[[members]]
+id = "alex"
+display_name = "Alex"
+kind = "human"
+color = "#3b82f6"
+
+[[members]]
+id = "willow"
+display_name = "Willow"
+kind = "agent"
+color = "#a855f7"
+persona_file = "personas/willow.md"   # optional; extra instructions for this agent
+
+[members.adapter]
+type = "claude_cli"
+session_id = "00000000-0000-0000-0000-000000000000"
+max_budget_usd = 0.50       # per wake-up
+timeout_seconds = 300
+
+[[members]]
+id = "rowan"
+display_name = "Rowan"
+kind = "agent"
+color = "#10b981"
+
+[members.adapter]
+type = "codex_cli"
+session_id = "00000000-0000-0000-0000-000000000000"
+profile = "default"
+sandbox = "read-only"
+timeout_seconds = 300

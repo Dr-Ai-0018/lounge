@@ -14,14 +14,27 @@ Members, agent identities and adapters are defined by configuration, not hard-co
 
 ## 使用 / Usage
 
-尚未发布。部署与配置说明将放在 `guide/`。
-Not released yet. Deployment and configuration docs will live in `guide/`.
+尚未发布。当前可以跑起后端：
+Not released yet. The backend runs today:
+
+```sh
+cp configs/example.toml configs/local.toml   # edit members, sessions, limits
+uv run --project backend lounge --config configs/local.toml check
+uv run --project backend lounge --config configs/local.toml serve
+```
+
+文档 / Docs: [configuration](guide/configuration.md) · [WebSocket protocol](guide/protocol.md)
 
 ## 开发 / Development
 
-- 后端 / Backend: Python (uv) + FastAPI
+- 后端 / Backend: Python 3.12+ (uv) + FastAPI + SQLite
 - 前端 / Frontend: Vue 3 + Vite + TypeScript (pnpm)
-- 存储 / Storage: SQLite
+
+```sh
+cd backend
+uv run pytest
+uv run ruff check src tests && uv run ruff format --check src tests
+```
 
 ## License
 
