@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 log = logging.getLogger(__name__)
 
@@ -67,6 +67,7 @@ class Hub:
     def __init__(self) -> None:
         self._clients: set[Client] = set()
         self._typing: dict[str, asyncio.TimerHandle | None] = {}
+        self._activity: dict[str, Literal["thinking", "typing"]] = {}
 
     # -- connections & presence -------------------------------------------------
 
@@ -119,9 +120,22 @@ class Hub:
         if member_id in self._typing:
             self.set_typing(member_id, False)
 
+    def activity(self) -> dict[str, Literal["thinking", "typing"]]:
+        return dict(self._activity)
+
+    def set_activity(self, agent_id: str, state: Literal["thinking", "typing"] | None) -> None:
+        if self._activity.get(agent_id) == state:
+            return
+        if state is None:
+            self._activity.pop(agent_id, None)
+        else:
+            self._activity[agent_id] = state
+        self.broadcast({"type": "activity", "members": self.activity()})
+
     def close(self) -> None:
         for handle in self._typing.values():
             if handle is not None:
                 handle.cancel()
         self._typing.clear()
+        self._activity.clear()
         self._clients.clear()

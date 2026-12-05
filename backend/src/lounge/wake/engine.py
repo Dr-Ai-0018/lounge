@@ -22,11 +22,11 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from ..adapters import Adapter, AdapterError, Delta, Final, build_adapter
-from ..chat import ChatService
+from ..chat import ChatError, ChatService
 from ..config import LoungeConfig, MemberConfig
 from ..hub import Hub
 from ..store import Message, Store
-from .prompt import MarkerFilter, build_prompt, parse_reply
+from .prompt import MarkerFilter, build_prompt, parse_reactions, parse_reply
 
 log = logging.getLogger(__name__)
 
@@ -155,29 +155,49 @@ class WakeEngine:
                 turns_left = cap - used - 1
             run_id = await self.store.start_run(agent.id, trigger, day)
 
-        persona = self._read_persona(agent)
-        prompt = build_prompt(self.config, agent, new, persona, turns_left)
-        timeout = agent.adapter.timeout_seconds if agent.adapter else 300
         self.hub.set_typing(agent.id, True)
+        self.hub.set_activity(agent.id, "thinking")
         try:
-            text, final = await asyncio.wait_for(self._stream(agent.id, run_id, prompt), timeout)
+            await self._respond(agent, run_id, new, upto, turns_left)
         except TimeoutError:
+            timeout = agent.adapter.timeout_seconds if agent.adapter else 300
             await self._fail(agent.id, run_id, "timeout", f"no reply within {timeout}s")
-            return
-        except AdapterError as exc:
-            await self._fail(agent.id, run_id, "error", str(exc))
-            return
         except asyncio.CancelledError:
             await self._fail(agent.id, run_id, "interrupted", "lounge shut down")
             raise
+        except Exception as exc:  # noqa: BLE001 - record failed runs and discard their drafts
+            await self._fail(agent.id, run_id, "error", str(exc))
+            if not isinstance(exc, AdapterError):
+                log.exception("reply processing for %s failed", agent.id)
         finally:
             self.hub.set_typing(agent.id, False)
+            self.hub.set_activity(agent.id, None)
 
+    async def _respond(
+        self,
+        agent: MemberConfig,
+        run_id: int,
+        new: list[Message],
+        upto: int,
+        turns_left: int | None,
+    ) -> None:
+        persona = self._read_persona(agent)
+        prompt = build_prompt(self.config, agent, new, persona, turns_left)
+        timeout = agent.adapter.timeout_seconds if agent.adapter else 300
+        text, final = await asyncio.wait_for(self._stream(agent.id, run_id, prompt), timeout)
+        # Preserve the legacy typing event order: idle before the final message is posted.
+        self.hub.set_typing(agent.id, False)
         cost = await self._run_cost(agent.id, final)
+        text, reactions = parse_reactions(text)
         body, ended = parse_reply(text)
+        for target, emoji in reactions:
+            try:
+                await self.chat.react(agent.id, target if target is not None else new[-1].id, emoji)
+            except ChatError:
+                continue  # Invalid emoji and missing targets are quiet no-ops for agents.
         await self.store.set_cursor(agent.id, upto)
         if not body:
-            await self.store.finish_run(run_id, "pass", cost_usd=cost)
+            await self.store.finish_run(run_id, "pass", cost_usd=cost, counts_as_turn=not reactions)
             self.hub.broadcast({"type": "message.discarded", "run_id": run_id, "author": agent.id})
             return
         message = await self.chat.post(
@@ -210,6 +230,7 @@ class WakeEngine:
                     text = text.lstrip()
                 if text:
                     started = True
+                    self.hub.set_activity(agent_id, "typing")
                     self.hub.broadcast(
                         {
                             "type": "message.delta",

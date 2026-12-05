@@ -31,6 +31,24 @@ class ServerConfig(_Strict):
     static_dir: Path | None = None
 
 
+class RoomConfig(_Strict):
+    name: str = "Lounge"
+    reactions: list[str] = Field(
+        default_factory=lambda: ["❤️", "😂", "👍", "🥺", "🌙", "☕"],
+        min_length=1,
+        max_length=12,
+    )
+
+    @field_validator("reactions")
+    @classmethod
+    def _valid_reactions(cls, value: list[str]) -> list[str]:
+        if any(not emoji.strip() for emoji in value):
+            raise ValueError("reactions must be non-empty strings")
+        if len(set(value)) != len(value):
+            raise ValueError("reactions must not contain duplicates")
+        return value
+
+
 class LimitsConfig(_Strict):
     agent_turns_per_day: int = Field(20, ge=0)
     timezone: str = "UTC"
@@ -104,6 +122,7 @@ class MemberConfig(_Strict):
 
 class LoungeConfig(_Strict):
     server: ServerConfig = Field(default_factory=ServerConfig)
+    room: RoomConfig = Field(default_factory=RoomConfig)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
     members: list[MemberConfig] = Field(min_length=1)
 

@@ -64,3 +64,29 @@ def test_invalid_configs_point_at_the_field(tmp_path, body, fragment):
 def test_invalid_toml(tmp_path):
     with pytest.raises(ConfigError, match="not valid TOML"):
         load_config(write(tmp_path, "[[members]\n"))
+
+
+def test_room_defaults_and_custom_values(tmp_path):
+    defaults = load_config(write(tmp_path, HUMAN)).room
+    assert defaults.name == "Lounge"
+    assert defaults.reactions == ["❤️", "😂", "👍", "🥺", "🌙", "☕"]
+    room = load_config(write(tmp_path, '[room]\nname = "客厅"\nreactions = ["☕"]\n' + HUMAN)).room
+    assert room.name == "客厅"
+    assert room.reactions == ["☕"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["[]", '["😂", "😂"]', '[""]', '["  "]', "[42]", '"😂"', str(["a"] * 13)],
+)
+def test_invalid_room_reactions_raise_config_error(tmp_path, value):
+    with pytest.raises(ConfigError, match=r"room.reactions"):
+        load_config(write(tmp_path, f"[room]\nreactions = {value}\n" + HUMAN))
+
+
+def test_twelve_distinct_room_reactions_are_valid(tmp_path):
+    values = [str(i) for i in range(12)]
+    assert (
+        load_config(write(tmp_path, f"[room]\nreactions = {values!r}\n" + HUMAN)).room.reactions
+        == values
+    )

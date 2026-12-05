@@ -36,9 +36,11 @@ class Scripted:
         self.gate = gate
         self.chunks = chunks
         self.prompts = []
+        self.started = asyncio.Event()
 
     async def run(self, prompt):
         self.prompts.append(prompt)
+        self.started.set()
         if self.gate is not None:
             await self.gate.wait()
         text = self.reply(prompt, len(self.prompts))
@@ -241,6 +243,7 @@ async def test_cumulative_cost_becomes_per_run_delta(tmp_path):
         return [r[0] for r in db.execute("SELECT cost_usd FROM wake_runs ORDER BY id")]
 
     assert await store._run(costs) == [None, pytest.approx(0.4), pytest.approx(0.05)]
+    assert [e["members"] for e in rec.of("activity")] == [{"willow": "thinking"}, {}] * 3
     store.close()
 
 
@@ -270,4 +273,173 @@ async def test_silent_reply_never_streams(tmp_path):
     await engine.idle()
     assert rec.of("message.delta") == []
     assert len(rec.of("message.discarded")) == 1
+    store.close()
+
+
+async def test_agent_reactions_resolve_ids_and_last_new_message(tmp_path):
+    willow = Scripted(always("yes [[react:😂]][[react:#1 ☕]][[react:#999 😂]][[react:💥]]"))
+    config, store, chat, engine, rec = make(tmp_path, {"willow": willow})
+    await store.add_message("alex", "old")
+    await store.add_message("rowan", "newest from others")
+    await store.add_message("willow", "own latest message")
+    await engine._wake(config.member("willow"), "human")
+    await engine.idle()
+    messages = await store.messages_after(0)
+    assert [m.reactions for m in messages] == [{"☕": ["willow"]}, {"😂": ["willow"]}, {}, {}]
+    assert messages[-1].body == "yes"
+    assert len(rec.of("reaction.updated")) == 2
+    assert "".join(e["text"] for e in rec.of("message.delta")).strip() == "yes"
+    assert "Allowed reactions: ❤️ 😂 👍 🥺 🌙 ☕" in willow.prompts[0]
+    store.close()
+
+
+async def test_reaction_only_reply_is_quiet_and_uses_no_turn(tmp_path):
+    willow = Scripted(always("[[react:😂]][[react:#1 😂]]"), chunks=20)
+    rowan = Scripted(always("[[pass]]"))
+    config, store, chat, engine, rec = make(tmp_path, {"willow": willow, "rowan": rowan})
+    await chat.post("rowan", "hi @willow")
+    await engine.idle()
+    assert await bodies(store) == [("rowan", "hi @willow")]
+    assert rowan.prompts == []
+    assert rec.of("message.delta") == []
+    assert len(rec.of("reaction.updated")) == 1
+    assert len(rec.of("message.discarded")) == 1
+    assert await store.agent_turns_on(engine._today()) == 0
+    assert await store.get_cursor("willow") == 1
+    assert (
+        await store._run(lambda db: db.execute("SELECT status FROM wake_runs").fetchone()[0])
+        == "pass"
+    )
+    assert [e["members"] for e in rec.of("activity")] == [{"willow": "thinking"}, {}]
+    store.close()
+
+
+async def test_agent_reactions_never_toggle_off_and_invalid_reactions_are_ignored(tmp_path):
+    willow = Scripted(always("[[react:#1 😂]][[react:#999 ☕]][[react:💥]]"), chunks=30)
+    config, store, chat, engine, rec = make(tmp_path, {"willow": willow})
+    for i in range(2):
+        await chat.post("alex", f"hi {i} @willow")
+        await engine.idle()
+    assert (await store.get_message(1)).reactions == {"😂": ["willow"]}
+    assert len(rec.of("reaction.updated")) == 1
+    assert rec.of("message.delta") == []
+    assert len(rec.of("message.discarded")) == 2
+    store.close()
+
+
+async def test_reaction_with_body_counts_as_normal_agent_reply(tmp_path):
+    willow = Scripted(always("hello [[react:😂]] [[end]]"), chunks=30)
+    config, store, chat, engine, rec = make(tmp_path, {"willow": willow})
+    await chat.post("rowan", "hi @willow")
+    await engine.idle()
+    assert await store.agent_turns_on(engine._today()) == 1
+    assert (await store.messages_after(0))[-1].body == "hello"
+    assert not await engine.round_open()
+    store.close()
+
+
+async def test_activity_thinking_then_typing_then_idle(tmp_path):
+    gate = asyncio.Event()
+    willow = Scripted(always("hello"), gate=gate, chunks=3)
+    config, store, chat, engine, rec = make(tmp_path, {"willow": willow})
+    await chat.post("alex", "hi @willow")
+    # The fake adapter records its prompt only once the thinking state is set.
+    await asyncio.wait_for(willow.started.wait(), 1)
+    assert engine.hub.activity() == {"willow": "thinking"}
+    assert engine.hub.typing() == ["willow"]
+    gate.set()
+    await engine.idle()
+    assert [e["members"] for e in rec.of("activity")] == [
+        {"willow": "thinking"},
+        {"willow": "typing"},
+        {},
+    ]
+    typing_event = next(e for e in rec.of("activity") if e["members"] == {"willow": "typing"})
+    assert rec.events.index(typing_event) < rec.events.index(rec.of("message.delta")[0])
+    assert engine.hub.activity() == {}
+    assert engine.hub.typing() == []
+    store.close()
+
+
+@pytest.mark.parametrize("reply", ["[[pass]]", AdapterError("boom"), RuntimeError("unexpected")])
+async def test_activity_clears_on_silence_or_failure(tmp_path, reply):
+    willow = Scripted(always(reply), chunks=10)
+    config, store, chat, engine, rec = make(tmp_path, {"willow": willow})
+    await chat.post("alex", "hi @willow")
+    await engine.idle()
+    assert [e["members"] for e in rec.of("activity")] == [{"willow": "thinking"}, {}]
+    assert engine.hub.activity() == {}
+    assert engine.hub.typing() == []
+    assert len(rec.of("message.discarded")) == 1
+    store.close()
+
+
+async def test_activity_clears_on_timeout_and_shutdown(tmp_path):
+    for cancel in (False, True):
+        willow = Scripted(always("late"), gate=asyncio.Event())
+        config, store, chat, engine, rec = make(tmp_path, {"willow": willow})
+        object.__setattr__(config.member("willow").adapter, "timeout_seconds", 0.05)
+        await chat.post("alex", "hi @willow")
+        await asyncio.wait_for(willow.started.wait(), 1)
+        if cancel:
+            await engine.close()
+        else:
+            await engine.idle()
+        assert [e["members"] for e in rec.of("activity")] == [{"willow": "thinking"}, {}]
+        assert engine.hub.activity() == {}
+        assert engine.hub.typing() == []
+        assert len(rec.of("message.discarded")) == 1
+        assert await store._run(
+            lambda db: db.execute("SELECT status FROM wake_runs ORDER BY id DESC").fetchone()[0]
+        ) == ("interrupted" if cancel else "timeout")
+        store.close()
+
+
+@pytest.mark.parametrize("reply", ["[[react:💥]]", "[[react:#999 😂]]"])
+async def test_invalid_reaction_only_reply_stays_silent_and_free(tmp_path, reply):
+    willow = Scripted(always(reply), chunks=20)
+    config, store, chat, engine, rec = make(tmp_path, {"willow": willow})
+    await chat.post("rowan", "hi @willow")
+    await engine.idle()
+    assert await bodies(store) == [("rowan", "hi @willow")]
+    assert rec.of("reaction.updated") == []
+    assert rec.of("message.delta") == []
+    assert len(rec.of("message.discarded")) == 1
+    assert await store.agent_turns_on(engine._today()) == 0
+    store.close()
+
+
+async def test_human_reaction_does_not_wake_agents_or_open_round(tmp_path):
+    willow = Scripted(always("should not run"))
+    config, store, chat, engine, rec = make(tmp_path, {"willow": willow})
+    message = await store.add_message("rowan", "old")
+    await store.set_state("round_open", "0")
+    await chat.react("alex", message.id, "😂", toggle=True)
+    await chat.react("alex", message.id, "😂", toggle=True)
+    await engine.idle()
+    assert willow.prompts == []
+    assert not await engine.round_open()
+    assert await store.agent_turns_on(engine._today()) == 0
+    assert [e["reactions"] for e in rec.of("reaction.updated")] == [{"😂": ["alex"]}, {}]
+    store.close()
+
+
+async def test_activity_clears_if_stream_fails_after_visible_delta(tmp_path):
+    class BrokenStream:
+        async def run(self, prompt):
+            yield Delta("partial")
+            raise AdapterError("stream broke")
+
+    config, store, chat, engine, rec = make(tmp_path, {"willow": BrokenStream()})
+    await chat.post("alex", "hi @willow")
+    await engine.idle()
+    assert [e["members"] for e in rec.of("activity")] == [
+        {"willow": "thinking"},
+        {"willow": "typing"},
+        {},
+    ]
+    assert len(rec.of("message.delta")) == 1
+    assert len(rec.of("message.discarded")) == 1
+    assert await bodies(store) == [("alex", "hi @willow")]
+    assert engine.hub.typing() == []
     store.close()
