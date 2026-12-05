@@ -1,0 +1,253 @@
+import { computed, reactive } from 'vue'
+import type { Member, Message, RunId, ServerEvent } from '../lib/protocol'
+import { createRoomSocket } from '../lib/socket'
+import type { ConnectionState } from '../lib/socket'
+
+export interface ChatRow extends Omit<Message, 'id'> {
+  id: number | null
+  key: string
+  draft?: boolean
+  run_id?: RunId
+  client_id?: string
+  delivery?: 'queued' | 'sending' | 'failed'
+  error?: string
+}
+
+export function createRoomStore() {
+  const state = reactive({
+    connection: 'connecting' as ConnectionState,
+    loaded: false,
+    me: '',
+    members: [] as Member[],
+    online: [] as string[],
+    typing: [] as string[],
+    messages: [] as Message[],
+    pending: [] as ChatRow[],
+    drafts: [] as ChatRow[],
+    hasMore: false,
+    loadingHistory: false,
+    error: '',
+    snapshotVersion: 0,
+    historyVersion: 0,
+    replyTo: null as Message | null,
+  })
+  let historyTimer: ReturnType<typeof setTimeout> | undefined
+  const acknowledgements = new Map<string, ReturnType<typeof setTimeout>>()
+
+  const socket = createRoomSocket({
+    onEvent: receive,
+    onState(connection) {
+      state.connection = connection
+      if (connection === 'disconnected') {
+        state.online = []
+        state.typing = []
+        finishHistory()
+        for (const pending of state.pending) {
+          if (pending.delivery === 'sending') {
+            fail(pending, '连接中断，未确认是否送达；请核对后重试。')
+          }
+        }
+      }
+    },
+    onSent(clientId) {
+      const pending = state.pending.find((item) => item.client_id === clientId)
+      if (!pending) return
+      pending.delivery = 'sending'
+      acknowledgements.set(clientId, setTimeout(() => {
+        fail(pending, '暂未收到送达确认；请核对后重试。')
+      }, 20_000))
+    },
+    onError(message) {
+      state.error = message
+    },
+  })
+
+  function clearAcknowledgement(clientId?: string) {
+    if (!clientId) return
+    clearTimeout(acknowledgements.get(clientId))
+    acknowledgements.delete(clientId)
+  }
+
+  function fail(pending: ChatRow, error: string) {
+    clearAcknowledgement(pending.client_id)
+    pending.delivery = 'failed'
+    pending.error = error
+  }
+
+  function finishHistory() {
+    clearTimeout(historyTimer)
+    state.loadingHistory = false
+  }
+
+  function unique(messages: Message[]) {
+    return [...new Map(messages.map((message) => [message.id, message])).values()]
+      .sort((a, b) => a.id - b.id)
+  }
+
+  function receive(event: ServerEvent) {
+    switch (event.type) {
+      case 'snapshot':
+        state.me = event.me
+        state.members = event.members
+        state.online = event.online
+        state.typing = event.typing
+        state.messages = unique(event.messages)
+        state.hasMore = event.has_more
+        state.drafts = []
+        state.error = ''
+        state.loaded = true
+        finishHistory()
+        state.snapshotVersion++
+        break
+      case 'message.created':
+        clearAcknowledgement(event.client_id ?? undefined)
+        state.pending = state.pending.filter((item) => item.client_id !== event.client_id)
+        if (event.run_id !== undefined) {
+          state.drafts = state.drafts.filter((item) => item.run_id !== event.run_id)
+        }
+        state.messages = unique([...state.messages, event.message])
+        break
+      case 'message.delta': {
+        const draft = state.drafts.find((item) => item.run_id === event.run_id)
+        if (draft) draft.body += event.text
+        else state.drafts.push({
+          key: `draft-${typeof event.run_id}-${event.run_id}`,
+          id: null,
+          author: event.author,
+          body: event.text,
+          reply_to: null,
+          created_at: new Date().toISOString(),
+          meta: {},
+          draft: true,
+          run_id: event.run_id,
+        })
+        break
+      }
+      case 'message.discarded':
+        state.drafts = state.drafts.filter((item) => item.run_id !== event.run_id)
+        break
+      case 'typing':
+        state.typing = event.members
+        break
+      case 'presence':
+        state.online = event.online
+        break
+      case 'history':
+        state.messages = unique([...event.messages, ...state.messages])
+        state.hasMore = event.has_more
+        finishHistory()
+        state.historyVersion++
+        break
+      case 'error': {
+        const pending = state.pending.find((item) => item.client_id === event.client_id)
+        if (pending) fail(pending, `发送失败：${translateError(event.message)}`)
+        else {
+          state.error = translateError(event.message)
+          finishHistory()
+        }
+        break
+      }
+    }
+  }
+
+  const rows = computed<ChatRow[]>(() => [
+    ...state.messages.map((message) => ({
+      ...message,
+      key: `message-${message.id}`,
+    })),
+    ...state.pending,
+    ...state.drafts,
+  ].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)))
+  const memberMap = computed(() => new Map(state.members.map((member) => [member.id, member])))
+  const messageMap = computed(() => new Map(state.messages.map((message) => [message.id, message])))
+
+  function member(id: string): Member {
+    return memberMap.value.get(id) ?? {
+      id,
+      display_name: id,
+      kind: 'human',
+    }
+  }
+
+  function send(body: string, replyTo: number | null = state.replyTo?.id ?? null): boolean {
+    if (!state.loaded || !body.trim()) return false
+    const clientId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
+    const pending: ChatRow = {
+      key: `pending-${clientId}`,
+      id: null,
+      author: state.me,
+      body: body.trim(),
+      reply_to: replyTo ?? null,
+      created_at: new Date().toISOString(),
+      meta: {},
+      client_id: clientId,
+      delivery: 'queued',
+    }
+    state.pending.push(pending)
+    socket.send({
+      type: 'message.send',
+      body: pending.body,
+      reply_to: replyTo ?? undefined,
+      client_id: clientId,
+    })
+    state.replyTo = null
+    return true
+  }
+
+  function retry(row: ChatRow) {
+    if (row.delivery !== 'failed') return
+    const selectedReply = state.replyTo
+    if (send(row.body, row.reply_to)) {
+      state.pending = state.pending.filter((item) => item.key !== row.key)
+    }
+    state.replyTo = selectedReply
+  }
+
+  function loadHistory() {
+    const first = state.messages[0]
+    if (!first || !state.hasMore || state.loadingHistory || state.connection !== 'connected') return
+    state.loadingHistory = true
+    if (!socket.send({
+      type: 'history.before',
+      before_id: first.id,
+    })) {
+      finishHistory()
+      return
+    }
+    historyTimer = setTimeout(() => {
+      finishHistory()
+      state.error = '历史消息加载超时，请重试。'
+    }, 12_000)
+  }
+
+  return {
+    state,
+    rows,
+    member,
+    message: (id: number) => messageMap.value.get(id),
+    send,
+    retry,
+    loadHistory,
+    setTyping: (on: boolean) => socket.send({
+      type: 'typing',
+      on,
+    }),
+    start: socket.start,
+    stop() {
+      socket.stop()
+      finishHistory()
+      for (const timer of acknowledgements.values()) clearTimeout(timer)
+      acknowledgements.clear()
+    },
+  }
+}
+
+function translateError(message: string): string {
+  if (message === 'message is empty') return '消息不能为空。'
+  const length = message.match(/^message is longer than (\d+) characters$/)
+  if (length) return `消息过长，最多允许 ${length[1]} 个字符。`
+  if (/reply_to|reply target|replied|reply.*exist/i.test(message)) return '被回复的消息不存在。'
+  return '请求未被接受，请检查消息内容后重试。'
+}
+
+export type RoomStore = ReturnType<typeof createRoomStore>

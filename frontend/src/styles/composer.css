@@ -1,0 +1,127 @@
+.composer {
+  z-index: 1;
+  flex: none;
+  padding: var(--space-2) var(--space-5) max(var(--space-3), env(safe-area-inset-bottom));
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+}
+
+.reply-preview {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  font-size: 12px;
+}
+
+.reply-preview > div {
+  min-width: 0;
+}
+
+.reply-preview strong {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.reply-preview p {
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cancel-reply {
+  min-width: 32px;
+  min-height: 32px;
+  flex: none;
+  color: var(--accent);
+  font-size: 22px;
+}
+
+.input-wrap {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-3);
+  padding: var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--chat);
+}
+
+.input-wrap:focus-within {
+  border-color: var(--accent);
+}
+
+textarea {
+  display: block;
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  min-height: 24px;
+  max-height: 144px;
+  margin: var(--space-2) 0 var(--space-2) var(--space-2);
+  padding: 0;
+  overflow-y: hidden;
+  resize: none;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 16px;
+  line-height: 24px;
+}
+
+textarea:focus-visible {
+  outline: 0;
+}
+
+textarea::placeholder {
+  color: var(--muted);
+  opacity: 0.8;
+}
+
+textarea:disabled {
+  cursor: wait;
+}
+
+.send-button {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  border-radius: 10px;
+  color: var(--surface);
+  background: var(--accent);
+}
+
+.send-button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 85%, var(--text));
+}
+
+.composer-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-height: 25px;
+  padding-inline: var(--space-2);
+  color: var(--muted);
+  font-size: 10px;
+}
+
+@media (max-width: 600px) {
+  .composer {
+    padding-inline: var(--space-3);
+    padding-bottom: max(var(--space-2), env(safe-area-inset-bottom));
+  }
+
+  .plain-text-note {
+    display: none;
+  }
+}
