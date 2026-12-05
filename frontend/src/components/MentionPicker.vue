@@ -34,7 +34,7 @@ watch(() => props.selected, () => {
       >
         <span class="avatar" aria-hidden="true">{{ initials(member.display_name) }}</span>
         <span class="mention-member"><strong>{{ member.display_name }}</strong><small>@{{ member.id }}</small></span>
-        <span v-if="member.kind === 'agent'" class="kind-tag">智能体</span>
+        <span v-if="member.kind === 'agent'" class="mention-kind">AI</span>
       </li>
     </ul>
   </div>
@@ -48,10 +48,9 @@ watch(() => props.selected, () => {
   left: 0;
   width: min(360px, 100%);
   overflow: hidden;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow);
+  background: var(--bubble);
+  border-radius: 14px;
+  box-shadow: var(--shadow-float);
 }
 
 .mention-heading {
@@ -59,8 +58,7 @@ watch(() => props.selected, () => {
   justify-content: space-between;
   padding: 10px var(--space-3);
   color: var(--muted);
-  border-bottom: 1px solid var(--line);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 ul {
@@ -101,6 +99,15 @@ strong {
 
 small {
   color: var(--muted);
+  font-size: 12px;
+}
+
+.mention-kind {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
   font-size: 11px;
+  font-weight: 600;
 }
 </style>

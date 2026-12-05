@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ChatRow, RoomStore } from '../stores/room'
 import MessageItem from './MessageItem.vue'
+import { buildTimeline } from '../lib/timeline'
 
 const props = defineProps<{ room: RoomStore }>()
 const emit = defineEmits<{ reply: [row: ChatRow] }>()
@@ -33,26 +34,14 @@ function onScroll() {
   if (element.scrollTop <= 48) props.room.loadHistory()
 }
 
-function dateKey(row: ChatRow) {
-  return new Date(row.created_at).toLocaleDateString('zh-CN')
-}
-
-function dateLabel(row: ChatRow) {
-  if (dateKey(row) === new Date().toLocaleDateString('zh-CN')) return '今天'
-  return new Date(row.created_at).toLocaleDateString('zh-CN', {
-    year: 'numeric',
-    month: 'long',
-    day: 'numeric',
-  })
-}
-
-function startsDay(index: number) {
-  return index === 0 || dateKey(rows.value[index]!) !== dateKey(rows.value[index - 1]!)
-}
-
-function grouped(index: number) {
-  return index > 0 && !startsDay(index) && rows.value[index - 1]!.author === rows.value[index]!.author
-}
+const timeline = computed(() => {
+  const room = props.room.roomName.value
+  return buildTimeline(rows.value, {
+    importStart: '以下是从别处搬来的旧话',
+    importEnd: `旧话就到这里，欢迎来到${room}`,
+    roundEnd: (name) => `${name}收了个尾，${room}安静下来了`,
+  }, (id) => props.room.member(id).display_name)
+})
 
 function jump(id: number) {
   const target = document.getElementById(`message-${id}`)
@@ -144,30 +133,32 @@ defineExpose({ goBottom })
   <section class="message-area" aria-label="聊天区域">
     <div ref="scroller" class="message-scroll" tabindex="0" aria-label="聊天消息，可向上滚动加载历史" @scroll.passive="onScroll">
       <div v-if="!room.state.loaded" class="room-placeholder" role="status">
-        <span class="placeholder-mark" aria-hidden="true">L</span>
-        <p>{{ room.state.connection === 'disconnected' ? '暂时连接不上客厅' : '正在连接客厅…' }}</p>
-        <small>{{ room.state.connection === 'disconnected' ? '正在自动重试，请检查网络或访问令牌' : '稍等，大家的消息马上就来' }}</small>
+        <span class="placeholder-lamp" aria-hidden="true" />
+        <p>{{ room.state.connection === 'disconnected' ? '暂时连不上客厅' : '正在推开客厅的门…' }}</p>
+        <small>{{ room.state.connection === 'disconnected' ? '正在自动重试，请检查网络或访问令牌' : '稍等，灯马上就亮' }}</small>
       </div>
       <div v-else-if="!rows.length" class="room-placeholder">
-        <span class="placeholder-mark" aria-hidden="true">L</span>
-        <p>还没有消息，打个招呼吧</p>
-        <small>人和灵感，都在这里相遇</small>
+        <span class="placeholder-lamp lit" aria-hidden="true" />
+        <p>{{ room.roomName.value }}里还没有人说话</p>
+        <small>泡杯茶，打个招呼吧</small>
       </div>
       <div v-else ref="content" class="message-feed" role="log" aria-live="off" aria-label="消息记录">
         <div class="history-status">
           <button v-if="room.state.hasMore" class="text-button" :disabled="room.state.loadingHistory || room.state.connection !== 'connected'" @click="room.loadHistory">
-            {{ room.state.loadingHistory ? '正在加载历史…' : '加载更早的消息' }}
+            {{ room.state.loadingHistory ? '正在翻出更早的话…' : '看看更早的话' }}
           </button>
-          <span v-else>聊天从这里开始</span>
+          <span v-else>故事从这里开始</span>
         </div>
-        <template v-for="(row, index) in rows" :key="row.key">
-          <div v-if="startsDay(index)" class="day-marker">{{ dateLabel(row) }}</div>
+        <template v-for="item in timeline" :key="item.key">
+          <div v-if="item.kind === 'time'" class="time-marker"><span>{{ item.label }}</span></div>
+          <div v-else-if="item.kind === 'system'" class="system-line" role="note"><span>{{ item.text }}</span></div>
           <MessageItem
-            :row="row"
+            v-else
+            :row="item.row"
             :room="room"
-            :grouped="grouped(index)"
-            :active="activeId === row.id && row.id !== null"
-            :animate="pageVisible && visible.has(row.key)"
+            :position="item.position"
+            :active="activeId === item.row.id && item.row.id !== null"
+            :animate="pageVisible && visible.has(item.row.key)"
             @reply="emit('reply', $event)"
             @jump="jump"
           />
@@ -175,7 +166,10 @@ defineExpose({ goBottom })
       </div>
     </div>
     <div v-if="notice" class="list-notice" role="status">{{ notice }}<button class="text-button" aria-label="关闭提示" @click="notice = ''">关闭</button></div>
-    <button v-if="hasNew" class="new-message" @click="goBottom">有新消息 ↓</button>
+    <button v-if="hasNew" class="new-message" @click="goBottom">
+      有新消息
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m6 9 6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+    </button>
   </section>
 </template>
 
@@ -196,23 +190,37 @@ defineExpose({ goBottom })
 }
 
 .message-feed {
-  padding: 0 var(--space-5) var(--space-5);
-}
-
-.history-status,
-.day-marker {
-  color: var(--muted);
-  text-align: center;
-  font-size: 11px;
+  padding: 0 var(--space-5) var(--space-4);
 }
 
 .history-status {
   min-height: 44px;
   padding-top: var(--space-3);
+  color: var(--muted);
+  text-align: center;
+  font-size: 12px;
 }
 
-.day-marker {
-  margin: var(--space-3) 0 var(--space-5);
+.time-marker,
+.system-line {
+  display: flex;
+  justify-content: center;
+  margin: 18px 0 4px;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.time-marker span {
+  color: var(--muted);
+}
+
+.system-line span {
+  max-width: 90%;
+  padding: 3px 12px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent-soft) 70%, transparent);
+  color: var(--muted);
 }
 
 .room-placeholder {
@@ -220,32 +228,46 @@ defineExpose({ goBottom })
   align-items: center;
   justify-content: center;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: var(--space-2);
   min-height: 100%;
   padding: var(--space-5);
   text-align: center;
 }
 
-.placeholder-mark {
-  color: var(--accent);
-  font-size: 36px;
-  font-weight: 300;
+.room-placeholder p {
+  font-size: 16px;
 }
 
 .room-placeholder small {
   color: var(--muted);
+  font-size: 13px;
+}
+
+.placeholder-lamp {
+  width: 18px;
+  height: 18px;
+  margin-bottom: var(--space-3);
+  border-radius: 50%;
+  background: var(--line);
+}
+
+.placeholder-lamp.lit {
+  background: var(--lamp);
+  box-shadow: 0 0 0 10px color-mix(in srgb, var(--lamp) 18%, transparent), 0 0 46px 18px color-mix(in srgb, var(--lamp) 30%, transparent);
 }
 
 .new-message {
   position: absolute;
   right: var(--space-5);
   bottom: var(--space-4);
-  padding: 10px var(--space-4);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 14px;
   color: var(--accent);
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 24px;
-  box-shadow: var(--shadow);
+  background: var(--bubble);
+  border-radius: 999px;
+  box-shadow: var(--shadow-float);
   font-size: 13px;
 }
 
@@ -255,11 +277,10 @@ defineExpose({ goBottom })
   left: var(--space-4);
   max-width: calc(100% - 32px);
   padding: var(--space-2) var(--space-3);
-  background: var(--surface);
-  border: 1px solid var(--line);
+  background: var(--bubble);
   border-radius: var(--radius-sm);
-  box-shadow: var(--shadow);
-  font-size: 12px;
+  box-shadow: var(--shadow-float);
+  font-size: 13px;
 }
 
 @media (max-width: 600px) {

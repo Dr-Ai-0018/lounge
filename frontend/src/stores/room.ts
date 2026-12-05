@@ -1,5 +1,5 @@
 import { computed, reactive } from 'vue'
-import type { Member, Message, RunId, ServerEvent } from '../lib/protocol'
+import type { Member, Message, Room, RunId, ServerEvent } from '../lib/protocol'
 import { createRoomSocket } from '../lib/socket'
 import type { ConnectionState } from '../lib/socket'
 
@@ -18,6 +18,7 @@ export function createRoomStore() {
     connection: 'connecting' as ConnectionState,
     loaded: false,
     me: '',
+    room: null as Room | null,
     members: [] as Member[],
     online: [] as string[],
     typing: [] as string[],
@@ -88,6 +89,7 @@ export function createRoomStore() {
     switch (event.type) {
       case 'snapshot':
         state.me = event.me
+        state.room = event.room ?? null
         state.members = event.members
         state.online = event.online
         state.typing = event.typing
@@ -161,6 +163,7 @@ export function createRoomStore() {
     ...state.pending,
     ...state.drafts,
   ])
+  const roomName = computed(() => state.room?.name.trim() || '客厅')
   const memberMap = computed(() => new Map(state.members.map((member) => [member.id, member])))
   const messageMap = computed(() => new Map(state.messages.map((message) => [message.id, message])))
 
@@ -226,6 +229,7 @@ export function createRoomStore() {
   return {
     state,
     rows,
+    roomName,
     member,
     message: (id: number) => messageMap.value.get(id),
     send,

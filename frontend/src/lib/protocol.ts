@@ -6,6 +6,11 @@ export interface Member {
   color?: string | null
 }
 
+export interface Room {
+  name: string
+  reactions: string[]
+}
+
 export interface Message {
   id: number
   author: string
@@ -15,6 +20,7 @@ export interface Message {
   meta: {
     mentions?: string[]
     end?: boolean
+    imported?: boolean
     [key: string]: unknown
   }
 }
@@ -26,6 +32,7 @@ export type ServerEvent =
   | {
       type: 'snapshot'
       me: string
+      room?: Room
       members: Member[]
       online: string[]
       typing: string[]
@@ -116,6 +123,10 @@ function member(value: unknown): value is Member {
     && (value.color == null || typeof value.color === 'string')
 }
 
+function room(value: unknown): value is Room {
+  return object(value) && typeof value.name === 'string' && strings(value.reactions)
+}
+
 function runId(value: unknown): value is RunId {
   return typeof value === 'string' || Number.isSafeInteger(value)
 }
@@ -128,7 +139,8 @@ export function parseServerEvent(raw: string): ServerEvent | null {
       if (typeof value.me !== 'string'
         || !Array.isArray(value.members) || !value.members.every(member)
         || !strings(value.online) || !strings(value.typing)
-        || !messages(value.messages) || typeof value.has_more !== 'boolean') return null
+        || !messages(value.messages) || typeof value.has_more !== 'boolean'
+        || (value.room !== undefined && !room(value.room))) return null
       break
     case 'message.created':
       if (!message(value.message)

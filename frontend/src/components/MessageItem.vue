@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import { initials, memberColor, mentionParts, summary } from '../lib/presentation'
+import { computed, onBeforeUnmount, ref } from 'vue'
+import { initials, memberColor, summary } from '../lib/presentation'
+import { renderMarkdown } from '../lib/markdown'
+import type { GroupPosition } from '../lib/timeline'
 import type { ChatRow, RoomStore } from '../stores/room'
 
 const props = defineProps<{
   row: ChatRow
   room: RoomStore
-  grouped: boolean
+  position: GroupPosition
   active: boolean
   animate: boolean
 }>()
@@ -16,58 +18,109 @@ const emit = defineEmits<{
 }>()
 const author = computed(() => props.room.member(props.row.author))
 const own = computed(() => props.row.author === props.room.state.me)
-const parts = computed(() => mentionParts(props.row.body, props.room.state.members))
+const leads = computed(() => props.position === 'single' || props.position === 'first')
+const html = computed(() => renderMarkdown(props.row.body, props.room.state.members))
 const quoted = computed(() => props.row.reply_to === null ? undefined : props.room.message(props.row.reply_to))
 const time = computed(() => new Date(props.row.created_at).toLocaleTimeString('zh-CN', {
   hour: '2-digit',
   minute: '2-digit',
+  hour12: false,
 }))
 const fullTime = computed(() => new Date(props.row.created_at).toLocaleString('zh-CN'))
+const showActions = ref(false)
+let pressTimer: ReturnType<typeof setTimeout> | undefined
+let copiedTimer: ReturnType<typeof setTimeout> | undefined
+
+// Long-press on touch screens reveals the action bar that hover reveals on desktop.
+function pressStart(event: PointerEvent) {
+  if (event.pointerType !== 'touch') return
+  clearTimeout(pressTimer)
+  pressTimer = setTimeout(() => { showActions.value = true }, 450)
+}
+
+function pressEnd() {
+  clearTimeout(pressTimer)
+}
+
+function onFocusOut(event: FocusEvent) {
+  if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) showActions.value = false
+}
+
+async function onBodyClick(event: MouseEvent) {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>('.code-copy')
+  if (!button) return
+  const code = button.closest('.code-block')?.querySelector('code')?.textContent ?? ''
+  try {
+    await navigator.clipboard.writeText(code)
+    button.textContent = '已复制'
+  } catch {
+    button.textContent = '复制失败'
+  }
+  clearTimeout(copiedTimer)
+  copiedTimer = setTimeout(() => { button.textContent = '复制' }, 1600)
+}
+
+function reply() {
+  showActions.value = false
+  emit('reply', props.row)
+}
+
+onBeforeUnmount(() => {
+  clearTimeout(pressTimer)
+  clearTimeout(copiedTimer)
+})
 </script>
 
 <template>
   <article
     :id="row.id === null ? undefined : `message-${row.id}`"
     class="message-row"
-    :class="{
+    :class="[`pos-${position}`, {
       own,
-      grouped,
       draft: row.draft,
       active,
+      'show-actions': showActions,
       'can-animate': animate,
-    }"
+    }]"
     :style="{ '--member-color': memberColor(author) }"
     :data-message-key="row.key"
     tabindex="-1"
-    :aria-label="`${author.display_name}，${fullTime}${row.draft ? '，草稿' : ''}`"
+    :aria-label="`${author.display_name}，${fullTime}${row.draft ? '，正在输入' : ''}`"
+    @pointerdown="pressStart"
+    @pointerup="pressEnd"
+    @pointercancel="pressEnd"
+    @pointerleave="pressEnd"
+    @contextmenu="showActions && $event.preventDefault()"
+    @focusout="onFocusOut"
   >
-    <div class="avatar-slot">
-      <span v-if="!grouped" class="avatar" aria-hidden="true">{{ initials(author.display_name) }}</span>
+    <div v-if="!own" class="avatar-slot">
+      <span v-if="leads" class="avatar" aria-hidden="true">{{ initials(author.display_name) }}</span>
     </div>
     <div class="message-content">
-      <div v-if="!grouped" class="author-line">
-        <span class="author-name">{{ author.display_name }}</span>
-        <span v-if="author.kind === 'agent'" class="kind-tag">智能体</span>
-        <span v-if="own" class="self-label">你</span>
-      </div>
-      <div class="bubble">
-        <button
-          v-if="row.reply_to !== null"
-          class="quote"
-          :aria-label="quoted ? `查看 ${room.member(quoted.author).display_name} 的原消息` : '原消息不在当前列表：更早的消息'"
-          @click="emit('jump', row.reply_to)"
-        >
-          <span class="quote-author">{{ quoted ? room.member(quoted.author).display_name : '更早的消息' }}</span>
-          <span class="quote-summary">{{ quoted ? summary(quoted.body) : '原消息尚未加载' }}</span>
-        </button>
-        <p class="message-body"><template v-for="(part, index) in parts" :key="index"><span :class="{ mention: part.mention }">{{ part.text }}</span></template><span v-if="row.draft" class="stream-cursor" aria-hidden="true">▎</span></p>
-        <div class="message-meta">
-          <span v-if="row.draft">草稿</span>
-          <span v-if="row.delivery === 'queued'">等待连接</span>
-          <span v-if="row.delivery === 'sending'">发送中</span>
-          <time :datetime="row.created_at" :title="fullTime">{{ time }}</time>
-          <button v-if="row.id !== null" class="reply-action" @click="emit('reply', row)">回复</button>
+      <div v-if="leads && !own" class="author-name">{{ author.display_name }}</div>
+      <div class="bubble-line">
+        <div class="bubble">
+          <button
+            v-if="row.reply_to !== null"
+            class="quote"
+            :style="quoted ? { '--quote-color': memberColor(room.member(quoted.author)) } : undefined"
+            :aria-label="quoted ? `查看 ${room.member(quoted.author).display_name} 的原消息` : '原消息不在当前列表：更早的消息'"
+            @click="emit('jump', row.reply_to)"
+          >
+            <span class="quote-author">{{ quoted ? room.member(quoted.author).display_name : '更早的消息' }}</span>
+            <span class="quote-summary">{{ quoted ? summary(quoted.body) : '原消息尚未加载' }}</span>
+          </button>
+          <div class="message-body md" @click="onBodyClick" v-html="html" />
         </div>
+        <div v-if="row.id !== null" class="actions">
+          <time :datetime="row.created_at" :title="fullTime">{{ time }}</time>
+          <button class="action" :aria-label="`回复 ${author.display_name}`" title="回复" @click="reply">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M10 7 5 12l5 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" /><path d="M5.5 12H14a5 5 0 0 1 5 5v1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" /></svg>
+          </button>
+        </div>
+      </div>
+      <div v-if="row.delivery === 'queued' || row.delivery === 'sending'" class="delivery">
+        {{ row.delivery === 'queued' ? '等连上就发' : '送出中…' }}
       </div>
       <div v-if="row.delivery === 'failed'" class="delivery-error" role="status">
         <span>{{ row.error }}</span>

@@ -1,6 +1,7 @@
 import type { Member } from './protocol'
 
-const palette = ['#2d77a3', '#9861bd', '#bf6550', '#26806c', '#a27627', '#b6507a']
+// Muted, warm-leaning hues: they tint avatars and names, never whole bubbles.
+const palette = ['#c0704a', '#6f8f5e', '#5f7fa0', '#9a6a9a', '#b08a3e', '#4f8c86']
 
 export function memberColor(member: Member): string {
   if (member.color && /^#[\da-f]{6}$/i.test(member.color)) return member.color
@@ -10,11 +11,22 @@ export function memberColor(member: Member): string {
 }
 
 export function initials(name: string): string {
-  return Array.from(name.trim()).slice(0, 2).join('').toLocaleUpperCase()
+  const chars = Array.from(name.trim())
+  // One CJK character reads as a name on its own; Latin names take their initials.
+  if (/\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Hangul}/u.test(chars[0] ?? '')) return chars[0]!
+  const words = name.trim().split(/\s+/).filter(Boolean)
+  const letters = words.length > 1 ? words.slice(0, 2).map((word) => Array.from(word)[0]) : chars.slice(0, 2)
+  return letters.join('').toLocaleUpperCase()
 }
 
 export function summary(body: string): string {
-  return body.replace(/\s+/g, ' ').slice(0, 90) || '（空消息）'
+  // A one-line preview: drop code fences and the common markdown punctuation.
+  const plain = body
+    .replace(/```[^\n]*\n?/g, '')
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/(^|\s)[>#-]+\s/g, '$1')
+    .replace(/[*_`~]+/g, '')
+  return plain.replace(/\s+/g, ' ').trim().slice(0, 90) || '（空消息）'
 }
 
 export function mentionParts(body: string, members: Member[]) {

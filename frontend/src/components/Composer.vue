@@ -177,7 +177,7 @@ onBeforeUnmount(stopTyping)
         ref="input"
         v-model="text"
         rows="1"
-        placeholder="说点什么，@ 提及伙伴…"
+        placeholder="说点什么吧…"
         :disabled="!room.state.loaded"
         :aria-expanded="pickerOpen"
         :aria-controls="pickerOpen ? 'mention-list' : undefined"
@@ -194,12 +194,11 @@ onBeforeUnmount(stopTyping)
         @compositionend="onCompositionEnd"
       />
       <button class="send-button" :disabled="!room.state.loaded || !text.trim() || composing" aria-label="发送消息" title="发送消息" @click="send">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m4 4 17 8-17 8 3-8-3-8Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" /><path d="M7 12h14" stroke="currentColor" stroke-width="1.7" /></svg>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 19V5m0 0-6 6m6-6 6 6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
       </button>
     </div>
     <div id="composer-hint" class="composer-hint">
-      <span>{{ room.state.connection === 'connected' ? 'Enter 发送 · Shift + Enter 换行' : '连接恢复后，将自动发送排队中的消息' }}</span>
-      <span class="plain-text-note">纯文本，安心聊</span>
+      {{ room.state.connection === 'connected' ? 'Enter 发送 · Shift + Enter 换行 · 支持 Markdown' : '连上之后，排队的消息会自动送出' }}
     </div>
   </footer>
 </template>
