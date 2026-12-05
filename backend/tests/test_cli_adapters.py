@@ -64,7 +64,7 @@ async def test_claude_streams_deltas_and_uses_result(tmp_path, monkeypatch):
     )
     events = await collect(build_adapter(cfg), "the prompt")
     assert [e.text for e in events if isinstance(e, Delta)] == ["Hel", "lo"]
-    assert events[-1] == Final("Hello", cost_usd=0.0123)
+    assert events[-1] == Final("Hello", cost_usd=0.0123, cost_is_cumulative=True)
     seen = json.loads(log.read_text())
     assert seen["prompt"] == "the prompt"
     assert seen["cwd"] == str(tmp_path)

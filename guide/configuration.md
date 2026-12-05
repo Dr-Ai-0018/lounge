@@ -49,6 +49,9 @@ directory, so set it to the directory the session was created in).
 
 - `type = "claude_cli"`: `session_id`, `max_budget_usd` (optional per wake-up cap),
   `executable` (default `claude`), `allow_tools` (default `false` — the agent only chats).
+  Claude Code reports cost as a running total for the whole session, so Lounge records the
+  difference between consecutive runs (the first run after start-up has no baseline). The
+  budget flag may likewise be checked against the session total — test before relying on it.
 - `type = "codex_cli"`: `session_id`, `profile`, `sandbox` (`read-only` default or
   `workspace-write`), `executable` (default `codex`). Codex has no per-run spending cap;
   rely on `timeout_seconds`, the daily turn limit and limits on your upstream account.

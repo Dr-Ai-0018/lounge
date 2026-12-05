@@ -20,6 +20,9 @@ class Final:
 
     text: str
     cost_usd: float | None = None
+    # True when cost_usd is the session's running total rather than this run's spend
+    # (Claude Code reports the cumulative cost of a resumed session).
+    cost_is_cumulative: bool = False
 
 
 AdapterEvent = Delta | Final

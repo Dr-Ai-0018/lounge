@@ -2,7 +2,8 @@
 
 Output is `--output-format stream-json`: partial text arrives as `stream_event` lines
 carrying `content_block_delta`/`text_delta`, and the run ends with a `result` line whose
-`result` field is the authoritative final text and `total_cost_usd` the spend.
+`result` field is the authoritative final text. `total_cost_usd` is the running total for
+the whole session (it includes earlier runs), so the engine turns it into a per-run delta.
 """
 
 from __future__ import annotations
@@ -80,4 +81,4 @@ class ClaudeCliAdapter:
         text = result.get("result")
         if not isinstance(text, str):
             raise AdapterError("claude result has no text")
-        yield Final(text, cost_usd=cost)
+        yield Final(text, cost_usd=cost, cost_is_cumulative=True)

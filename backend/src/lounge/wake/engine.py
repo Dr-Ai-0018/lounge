@@ -160,7 +160,7 @@ class WakeEngine:
         timeout = agent.adapter.timeout_seconds if agent.adapter else 300
         self.hub.set_typing(agent.id, True)
         try:
-            text, cost = await asyncio.wait_for(self._stream(agent.id, run_id, prompt), timeout)
+            text, final = await asyncio.wait_for(self._stream(agent.id, run_id, prompt), timeout)
         except TimeoutError:
             await self._fail(agent.id, run_id, "timeout", f"no reply within {timeout}s")
             return
@@ -173,6 +173,7 @@ class WakeEngine:
         finally:
             self.hub.set_typing(agent.id, False)
 
+        cost = await self._run_cost(agent.id, final)
         body, ended = parse_reply(text)
         await self.store.set_cursor(agent.id, upto)
         if not body:
@@ -187,7 +188,18 @@ class WakeEngine:
         )
         await self.store.finish_run(run_id, "ok", message_id=message.id, cost_usd=cost)
 
-    async def _stream(self, agent_id: str, run_id: int, prompt: str) -> tuple[str, float | None]:
+    async def _run_cost(self, agent_id: str, final: Final) -> float | None:
+        if final.cost_usd is None or not final.cost_is_cumulative:
+            return final.cost_usd
+        key = f"cost_total:{agent_id}"
+        previous = await self.store.get_state(key)
+        await self.store.set_state(key, repr(final.cost_usd))
+        if previous is None:
+            return None  # no baseline yet; the first total includes the session's history
+        delta = final.cost_usd - float(previous)
+        return round(delta, 6) if delta >= 0 else None
+
+    async def _stream(self, agent_id: str, run_id: int, prompt: str) -> tuple[str, Final]:
         final: Final | None = None
         async for event in self.adapters[agent_id].run(prompt):
             if isinstance(event, Delta):
@@ -204,7 +216,7 @@ class WakeEngine:
                 final = event
         if final is None:
             raise AdapterError("adapter finished without a reply")
-        return final.text, final.cost_usd
+        return final.text, final
 
     async def _fail(self, agent_id: str, run_id: int, status: str, error: str) -> None:
         log.warning("wake-up of %s failed (%s): %s", agent_id, status, error)

@@ -218,3 +218,27 @@ async def test_concurrent_agents_cannot_overshoot_the_cap(tmp_path):
     await engine.idle()
     assert await store.agent_turns_on(engine._today()) == 3
     store.close()
+
+
+class CumulativeCost(Scripted):
+    def __init__(self, totals):
+        super().__init__(always("hi"))
+        self.totals = iter(totals)
+
+    async def run(self, prompt):
+        self.prompts.append(prompt)
+        yield Final("hi", cost_usd=next(self.totals), cost_is_cumulative=True)
+
+
+async def test_cumulative_cost_becomes_per_run_delta(tmp_path):
+    willow = CumulativeCost([20.0, 20.4, 20.45])
+    config, store, chat, engine, rec = make(tmp_path, {"willow": willow})
+    for i in range(3):
+        await chat.post("alex", f"q{i} @willow")
+        await engine.idle()
+
+    def costs(db):
+        return [r[0] for r in db.execute("SELECT cost_usd FROM wake_runs ORDER BY id")]
+
+    assert await store._run(costs) == [None, pytest.approx(0.4), pytest.approx(0.05)]
+    store.close()
