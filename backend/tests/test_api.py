@@ -154,3 +154,30 @@ def test_snapshot_is_always_the_first_frame(client):
             b.send_json({"type": "message.send", "body": "after"})
             ev = recv_until(b, "message.created")
             assert ev["message"]["body"] == "after"
+
+
+def test_agent_reply_end_to_end(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+
+    monkeypatch.delenv("LOUNGE_TOKEN", raising=False)
+    fake = str(Path(__file__).with_name("fake_agent.py"))
+    cfg = make_config(tmp_path)
+    data = cfg.model_dump()
+    data["limits"]["max_message_chars"] = 20000
+    data["members"][1]["adapter"] = {"type": "command", "argv": [sys.executable, "-I", fake]}
+    cfg = LoungeConfig.model_validate(data)
+    with TestClient(create_app(cfg)) as c, c.websocket_connect("/ws") as ws:
+        recv_until(ws, "snapshot")
+        ws.send_json({"type": "message.send", "body": "hello agent"})
+        seen = []
+        while True:
+            ev = ws.receive_json()
+            seen.append(ev)
+            if ev["type"] == "message.created" and ev["message"]["author"] == "willow":
+                break
+        typing = [e["members"] for e in seen if e["type"] == "typing"]
+        assert typing == [["willow"], []]
+        deltas = [e for e in seen if e["type"] == "message.delta"]
+        assert deltas and all(d["run_id"] == ev["run_id"] for d in deltas)
+        assert ev["message"]["body"] == "heard: hello agent"

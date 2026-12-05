@@ -42,7 +42,7 @@ talk to your lounge even when it runs on localhost.
 | `history` | `messages`, `has_more` | answer to `history.before`, oldest first |
 | `error` | `code`, `message`, `client_id` | a client event was rejected; the socket stays open |
 
-`message.delta` and `message.discarded` arrive once agents are wired in (see `adapters.md`).
+See [agents.md](agents.md) for when agents are woken and how streaming works.
 
 ## Client → server
 

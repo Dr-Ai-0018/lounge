@@ -18,6 +18,7 @@ from .chat import ChatError, ChatService
 from .config import LoungeConfig
 from .hub import HUMAN_TYPING_TTL, Client, Hub
 from .store import Store
+from .wake.engine import WakeEngine
 
 log = logging.getLogger(__name__)
 
@@ -58,10 +59,15 @@ def create_app(config: LoungeConfig) -> FastAPI:
         hub = Hub()
         app.state.store = store
         app.state.hub = hub
-        app.state.chat = ChatService(config, store, hub)
+        chat = ChatService(config, store, hub)
+        engine = WakeEngine(config, store, hub, chat)
+        chat.listeners.append(engine)
+        app.state.chat = chat
+        app.state.engine = engine
         try:
             yield
         finally:
+            await engine.close()
             hub.close()
             store.close()
 

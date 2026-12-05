@@ -44,6 +44,10 @@ CREATE TABLE IF NOT EXISTS wake_runs (
     error       TEXT
 );
 CREATE INDEX IF NOT EXISTS wake_runs_day ON wake_runs(day, trigger, status);
+CREATE TABLE IF NOT EXISTS room_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -249,3 +253,22 @@ class Store:
             return cur.rowcount
 
         return await self._run(op)
+
+    # -- small persistent room state -------------------------------------------
+
+    async def get_state(self, key: str, default: str | None = None) -> str | None:
+        def op(db: sqlite3.Connection) -> str | None:
+            row = db.execute("SELECT value FROM room_state WHERE key = ?", (key,)).fetchone()
+            return row[0] if row else default
+
+        return await self._run(op)
+
+    async def set_state(self, key: str, value: str) -> None:
+        def op(db: sqlite3.Connection) -> None:
+            db.execute(
+                "INSERT INTO room_state (key, value) VALUES (?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
+        await self._run(op)
