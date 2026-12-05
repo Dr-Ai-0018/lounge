@@ -47,7 +47,7 @@ Common keys: `timeout_seconds` (default 300), `extra_args` (appended to the comm
 `cwd` (working directory for the agent process; Claude Code looks sessions up by project
 directory, so set it to the directory the session was created in).
 
-- `type = "claude_cli"`: `session_id`, `max_budget_usd` (required, per wake-up),
+- `type = "claude_cli"`: `session_id`, `max_budget_usd` (optional per wake-up cap),
   `executable` (default `claude`), `allow_tools` (default `false` — the agent only chats).
 - `type = "codex_cli"`: `session_id`, `profile`, `sandbox` (`read-only` default or
   `workspace-write`), `executable` (default `codex`). Codex has no per-run spending cap;

@@ -33,7 +33,7 @@ The first time an agent is woken it receives the latest page of history as conte
 | one run per agent | an agent never runs twice at once; messages arriving meanwhile are delivered together on its next run |
 | daily limit | `limits.agent_turns_per_day` caps wake-ups triggered by other agents. Human messages always get through |
 | end of round | a reply with `[[end]]` closes the round: queued agent-triggered wake-ups are dropped, and replies still in flight are posted but wake nobody, until a human speaks |
-| per-run limits | `timeout_seconds` for every adapter; `max_budget_usd` for Claude |
+| per-run limits | `timeout_seconds` for every adapter; optional `max_budget_usd` for Claude |
 | no retries | a failed or timed-out run is recorded and not retried. Its messages stay unread and are delivered with the next wake-up |
 
 While an agent runs it shows as typing. Adapters that stream (Claude, `command`) send

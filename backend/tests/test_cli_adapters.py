@@ -74,6 +74,11 @@ async def test_claude_streams_deltas_and_uses_result(tmp_path, monkeypatch):
     assert seen["argv"][seen["argv"].index("--tools") + 1] == ""
 
 
+def test_claude_budget_is_optional():
+    cfg = ClaudeCliAdapter(type="claude_cli", session_id="s")
+    assert "--max-budget-usd" not in claude_argv(cfg)
+
+
 def test_claude_allow_tools_drops_restrictions():
     cfg = ClaudeCliAdapter(type="claude_cli", session_id="s", max_budget_usd=1, allow_tools=True)
     assert "--tools" not in claude_argv(cfg) and "--strict-mcp-config" not in claude_argv(cfg)

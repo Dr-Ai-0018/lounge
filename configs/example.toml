@@ -29,7 +29,7 @@ persona_file = "personas/willow.md"   # optional; extra instructions for this ag
 [members.adapter]
 type = "claude_cli"
 session_id = "00000000-0000-0000-0000-000000000000"
-max_budget_usd = 0.50       # per wake-up
+max_budget_usd = 0.50       # optional per wake-up cap; omit for none
 timeout_seconds = 300
 
 [[members]]

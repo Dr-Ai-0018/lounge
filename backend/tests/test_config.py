@@ -50,7 +50,7 @@ def test_env_var_is_required_without_path(monkeypatch):
         (
             HUMAN
             + '[[members]]\nid = "a"\ndisplay_name = "A"\nkind = "agent"\n'
-            + '[members.adapter]\ntype = "claude_cli"\nsession_id = "x"\n',
+            + '[members.adapter]\ntype = "claude_cli"\nsession_id = "x"\nmax_budget_usd = 0\n',
             "max_budget_usd",
         ),
     ],

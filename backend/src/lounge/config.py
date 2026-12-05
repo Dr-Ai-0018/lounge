@@ -59,7 +59,8 @@ class ClaudeCliAdapter(_AdapterBase):
     type: Literal["claude_cli"]
     session_id: str = Field(min_length=1)
     executable: str = "claude"
-    max_budget_usd: float = Field(gt=0)
+    # Per wake-up spending cap passed to --max-budget-usd; unset means no cap.
+    max_budget_usd: float | None = Field(None, gt=0)
     # Woken agents only chat by default; loosen per member if you trust the room.
     allow_tools: bool = False
 

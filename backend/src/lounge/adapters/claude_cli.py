@@ -26,9 +26,9 @@ def build_argv(config: ClaudeCliConfig) -> list[str]:
         "stream-json",
         "--verbose",
         "--include-partial-messages",
-        "--max-budget-usd",
-        f"{config.max_budget_usd:g}",
     ]
+    if config.max_budget_usd is not None:
+        argv += ["--max-budget-usd", f"{config.max_budget_usd:g}"]
     if not config.allow_tools:
         argv += ["--tools", "", "--strict-mcp-config"]
     return argv + config.extra_args
