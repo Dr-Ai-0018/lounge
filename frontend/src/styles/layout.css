@@ -303,6 +303,24 @@
   transform: translateX(16px);
 }
 
+/* Docked (wide screens): the grid drops the panel column the moment it closes, so a leave
+   animation would have nowhere to play and the panel would fall into a second row. */
+@media (min-width: 1200px) {
+  .panel-leave-active {
+    transition: none;
+  }
+
+  .sidebar,
+  .chat-pane,
+  .side-panel {
+    grid-row: 1;
+  }
+
+  .side-panel {
+    grid-column: 3;
+  }
+}
+
 /* ---------- Panel contents ---------- */
 
 .profile-card {
