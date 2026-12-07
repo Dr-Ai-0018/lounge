@@ -5,7 +5,7 @@ from lounge.store import Message
 from lounge.wake.prompt import MarkerFilter, build_prompt, parse_reactions, parse_reply
 
 
-def test_prompt_speaks_to_the_agent_as_itself_and_keeps_mentions_rare():
+def test_prompt_reads_like_a_notification_not_a_role_brief():
     config = LoungeConfig.model_validate(
         {
             "limits": {"timezone": "Asia/Shanghai"},
@@ -36,13 +36,14 @@ def test_prompt_speaks_to_the_agent_as_itself_and_keeps_mentions_rare():
         meta={},
     )
     prompt = build_prompt(config, config.agents[0], [message], None, None)
-    assert "Alex (usually called Al); Rowan." in prompt
-    assert "This is not a role. You are Willow" in prompt
-    assert "People here call you Wil." in prompt
-    assert "Most messages need no @." in prompt
-    assert "e.g. @Rowan; then only Rowan is woken" in prompt
+    assert "Here with you: Alex (Al), Rowan." in prompt
+    assert "You're Willow. Just be yourself." in prompt
+    assert "each line you write goes out as its own message" in prompt
+    assert "@Rowan wakes only Rowan." in prompt
     assert "@alex" not in prompt and "@willow" not in prompt
-    assert "[#7 2026-12-07 22:46 Alex]" in prompt
+    assert prompt.endswith("[#7 2026-12-07 22:46 Alex]\nhi\n")
+    with_persona = build_prompt(config, config.agents[0], [message], "我就是我", None)
+    assert "我就是我" in with_persona and "Just be yourself" not in with_persona
 
 
 @pytest.mark.parametrize(

@@ -401,7 +401,7 @@ async def test_agent_reactions_resolve_ids_and_last_new_message(tmp_path):
     assert messages[-1].body == "yes"
     assert len(rec.of("reaction.updated")) == 2
     assert "".join(e["text"] for e in rec.of("message.delta")).strip() == "yes"
-    assert "Allowed reactions: ❤️ 😂 👍 🥺 🌙 ☕" in willow.prompts[0]
+    assert "(allowed: ❤️ 😂 👍 🥺 🌙 ☕)" in willow.prompts[0]
     store.close()
 
 
