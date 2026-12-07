@@ -1,16 +1,39 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import Header from './components/Header.vue'
+import Sidebar from './components/Sidebar.vue'
+import SidePanel from './components/SidePanel.vue'
+import MemberProfile from './components/MemberProfile.vue'
+import RoomInfo from './components/RoomInfo.vue'
 import MessageList from './components/MessageList.vue'
 import Composer from './components/Composer.vue'
 import { createRoomStore } from './stores/room'
 import type { ChatRow } from './stores/room'
 
+type Panel = { kind: 'room' } | { kind: 'member', id: string }
+
 const room = createRoomStore()
 const list = ref<InstanceType<typeof MessageList>>()
+const drawer = ref(false)
+const panel = ref<Panel | null>(null)
+
+const selected = computed(() => panel.value?.kind === 'member' ? panel.value.id : null)
+const panelTitle = computed(() => {
+  if (!panel.value) return ''
+  return panel.value.kind === 'room' ? '房间信息' : room.member(panel.value.id).display_name
+})
 
 function reply(row: ChatRow) {
   if (row.id !== null) room.state.replyTo = room.message(row.id) ?? null
+}
+
+function selectMember(id: string) {
+  panel.value = selected.value === id ? null : { kind: 'member', id }
+  drawer.value = false
+}
+
+function toggleInfo() {
+  panel.value = panel.value?.kind === 'room' ? null : { kind: 'room' }
 }
 
 async function onSent() {
@@ -23,16 +46,23 @@ onBeforeUnmount(room.stop)
 </script>
 
 <template>
-  <main class="lounge">
-    <Header :room="room" />
-    <div v-if="room.state.connection !== 'connected'" class="connection-strip" :class="{ offline: room.state.connection === 'disconnected' }" role="status">
-      {{ room.state.connection === 'connecting' ? '连接中…' : '已断开 · 正在自动重连' }}
-    </div>
-    <div v-if="room.state.error" class="room-error" role="alert">
-      <span>{{ room.state.error }}</span>
-      <button aria-label="关闭错误提示" @click="room.state.error = ''">关闭</button>
-    </div>
-    <MessageList ref="list" :room="room" @reply="reply" />
-    <Composer :room="room" @sent="onSent" />
-  </main>
+  <div class="lounge" :class="{ 'has-panel': panel }">
+    <Sidebar :room="room" :open="drawer" :selected="selected" @select="selectMember" @close="drawer = false" />
+    <main class="chat-pane">
+      <Header :room="room" :info-open="panel?.kind === 'room'" @menu="drawer = true" @info="toggleInfo" />
+      <div v-if="room.state.connection !== 'connected'" class="connection-strip" :class="{ offline: room.state.connection === 'disconnected' }" role="status">
+        {{ room.state.connection === 'connecting' ? '连接中…' : '已断开 · 正在自动重连' }}
+      </div>
+      <div v-if="room.state.error" class="room-error" role="alert">
+        <span>{{ room.state.error }}</span>
+        <button aria-label="关闭错误提示" @click="room.state.error = ''">关闭</button>
+      </div>
+      <MessageList ref="list" :room="room" @reply="reply" />
+      <Composer :room="room" @sent="onSent" />
+    </main>
+    <SidePanel :title="panelTitle" :open="panel !== null" @close="panel = null">
+      <RoomInfo v-if="panel?.kind === 'room'" :room="room" />
+      <MemberProfile v-else-if="panel?.kind === 'member'" :key="panel.id" :room="room" :id="panel.id" />
+    </SidePanel>
+  </div>
 </template>

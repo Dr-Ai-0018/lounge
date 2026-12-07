@@ -284,6 +284,8 @@ defineExpose({ goBottom })
 }
 
 .message-feed {
+  max-width: 920px;
+  margin: 0 auto;
   padding: 0 var(--space-5) var(--space-4);
 }
 

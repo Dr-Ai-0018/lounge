@@ -72,3 +72,27 @@ export function mentionParts(body: string, members: Member[]) {
   })
   return parts
 }
+
+export type PresenceTone = 'thinking' | 'typing' | 'idle' | 'online' | 'away'
+
+interface PresenceState {
+  me: string
+  online: string[]
+  typing: string[]
+  activity: Record<string, string>
+}
+
+/** What a member is up to right now, as a short label and a tone for the status dot. */
+export function presence(state: PresenceState, member: Member): { label: string, tone: PresenceTone } {
+  if (state.activity[member.id] === 'thinking') return { label: '在想…', tone: 'thinking' }
+  if (state.typing.includes(member.id)) return { label: '正在输入…', tone: 'typing' }
+  if (member.kind === 'agent') return { label: '空闲', tone: 'idle' }
+  if (member.id === state.me || state.online.includes(member.id)) return { label: '在线', tone: 'online' }
+  return { label: '不在', tone: 'away' }
+}
+
+/** Join names the Chinese way: 甲、乙和丙. */
+export function joinNames(list: string[]): string {
+  if (list.length <= 1) return list.join('')
+  return `${list.slice(0, -1).join('、')}和${list.at(-1)}`
+}

@@ -114,17 +114,6 @@ a {
   text-underline-offset: 2px;
 }
 
-.lounge {
-  max-width: 980px;
-  height: 100vh;
-  height: 100dvh;
-  margin: 0 auto;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  background: var(--chat);
-  box-shadow: 0 0 0 1px var(--line), 0 0 60px #5a3b1e14;
-}
 
 .connection-strip {
   flex: none;
@@ -193,11 +182,6 @@ a {
   white-space: nowrap;
 }
 
-@media (max-width: 980px) {
-  .lounge {
-    box-shadow: none;
-  }
-}
 
 @media (prefers-reduced-motion: reduce) {
   *,
