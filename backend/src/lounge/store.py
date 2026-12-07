@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -18,26 +19,7 @@ from typing import Any, TypeVar
 
 T = TypeVar("T")
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS messages (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    author     TEXT    NOT NULL,
-    body       TEXT    NOT NULL,
-    reply_to   INTEGER REFERENCES messages(id),
-    created_at TEXT    NOT NULL,
-    meta       TEXT    NOT NULL DEFAULT '{}'
-);
-CREATE TABLE IF NOT EXISTS agent_cursors (
-    agent_id     TEXT PRIMARY KEY,
-    last_seen_id INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS reactions (
-    message_id INTEGER NOT NULL REFERENCES messages(id),
-    member     TEXT NOT NULL,
-    emoji      TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (message_id, member, emoji)
-);
+WAKE_RUNS_TABLE = """
 CREATE TABLE IF NOT EXISTS wake_runs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     agent_id    TEXT NOT NULL,
@@ -50,8 +32,33 @@ CREATE TABLE IF NOT EXISTS wake_runs (
     cost_usd    REAL,
     error       TEXT,
     counts_as_turn INTEGER NOT NULL DEFAULT 1
+)
+"""
+WAKE_RUNS_DAY_INDEX = "CREATE INDEX IF NOT EXISTS wake_runs_day ON wake_runs(day, trigger, status)"
+
+SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS messages (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    author     TEXT    NOT NULL,
+    body       TEXT    NOT NULL,
+    reply_to   INTEGER REFERENCES messages(id),
+    created_at TEXT    NOT NULL,
+    meta       TEXT    NOT NULL DEFAULT '{{}}'
 );
-CREATE INDEX IF NOT EXISTS wake_runs_day ON wake_runs(day, trigger, status);
+CREATE TABLE IF NOT EXISTS agent_cursors (
+    agent_id     TEXT PRIMARY KEY,
+    last_seen_id INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reactions (
+    message_id INTEGER NOT NULL REFERENCES messages(id),
+    member     TEXT NOT NULL,
+    emoji      TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (message_id, member, emoji)
+);
+{WAKE_RUNS_TABLE};
+{WAKE_RUNS_DAY_INDEX};
+CREATE INDEX IF NOT EXISTS wake_runs_agent ON wake_runs(agent_id, id);
 CREATE TABLE IF NOT EXISTS room_state (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -122,6 +129,14 @@ def _messages_with_reactions(db: sqlite3.Connection, rows: list[sqlite3.Row]) ->
     return [_row_to_message(row, maps.get(row["id"], {})) for row in rows]
 
 
+def _set_cursor(db: sqlite3.Connection, agent_id: str, last_seen_id: int) -> None:
+    db.execute(
+        "INSERT INTO agent_cursors (agent_id, last_seen_id) VALUES (?, ?)"
+        " ON CONFLICT(agent_id) DO UPDATE SET last_seen_id = excluded.last_seen_id",
+        (agent_id, last_seen_id),
+    )
+
+
 class Store:
     def __init__(self, data_dir: Path) -> None:
         data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -134,11 +149,37 @@ class Store:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA foreign_keys=ON")
         self._db.executescript(SCHEMA)
-        columns = {row["name"] for row in self._db.execute("PRAGMA table_info(wake_runs)")}
-        if "counts_as_turn" not in columns:
-            self._db.execute(
-                "ALTER TABLE wake_runs ADD COLUMN counts_as_turn INTEGER NOT NULL DEFAULT 1"
-            )
+        self._migrate_wake_runs()
+
+    def _migrate_wake_runs(self) -> None:
+        db = self._db
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            schema = db.execute(
+                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'wake_runs'"
+            ).fetchone()[0]
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(wake_runs)")}
+            if "counts_as_turn" not in columns:
+                db.execute(
+                    "ALTER TABLE wake_runs ADD COLUMN counts_as_turn INTEGER NOT NULL DEFAULT 1"
+                )
+            if re.search(r"\bCHECK\s*\(\s*status\b", schema, re.IGNORECASE):
+                # SQLite cannot drop the old status constraint in place.
+                db.execute("ALTER TABLE wake_runs RENAME TO wake_runs_legacy")
+                db.execute(WAKE_RUNS_TABLE)
+                db.execute(
+                    "INSERT INTO wake_runs SELECT id, agent_id, trigger, day, started_at,"
+                    " finished_at, status, message_id, cost_usd, error, counts_as_turn"
+                    " FROM wake_runs_legacy"
+                )
+                # Carry forward the high-water mark even if the newest rows were deleted.
+                db.execute("DELETE FROM sqlite_sequence WHERE name = 'wake_runs'")
+                db.execute(
+                    "UPDATE sqlite_sequence SET name = 'wake_runs' WHERE name = 'wake_runs_legacy'"
+                )
+                db.execute("DROP TABLE wake_runs_legacy")
+                db.execute(WAKE_RUNS_DAY_INDEX)
+                db.execute("CREATE INDEX wake_runs_agent ON wake_runs(agent_id, id)")
 
     def close(self) -> None:
         with self._lock:
@@ -265,14 +306,7 @@ class Store:
         return await self._run(op)
 
     async def set_cursor(self, agent_id: str, last_seen_id: int) -> None:
-        def op(db: sqlite3.Connection) -> None:
-            db.execute(
-                "INSERT INTO agent_cursors (agent_id, last_seen_id) VALUES (?, ?)"
-                " ON CONFLICT(agent_id) DO UPDATE SET last_seen_id = excluded.last_seen_id",
-                (agent_id, last_seen_id),
-            )
-
-        await self._run(op)
+        await self._run(lambda db: _set_cursor(db, agent_id, last_seen_id))
 
     # -- wake runs ------------------------------------------------------------
 
@@ -294,26 +328,65 @@ class Store:
         cost_usd: float | None = None,
         error: str | None = None,
         counts_as_turn: bool = True,
+        *,
+        seen_through: int | None = None,
     ) -> None:
         def op(db: sqlite3.Connection) -> None:
-            db.execute(
+            row = db.execute(
                 "UPDATE wake_runs SET finished_at = ?, status = ?, message_id = ?,"
                 " cost_usd = ?, error = ?, counts_as_turn = ? WHERE id = ?",
                 (utcnow(), status, message_id, cost_usd, error, counts_as_turn, run_id),
             )
+            if seen_through is not None and row.rowcount:
+                agent_id = db.execute(
+                    "SELECT agent_id FROM wake_runs WHERE id = ?", (run_id,)
+                ).fetchone()[0]
+                _set_cursor(db, agent_id, seen_through)
 
         await self._run(op)
 
-    async def agent_turns_on(self, day: str) -> int:
-        """Agent-triggered wake-ups that day which did not fail (the daily brake counter)."""
+    async def agent_turns_on(self, day: str, *, include_running: bool = True) -> int:
+        """Count charged turns, optionally including reservations for active runs."""
 
         def op(db: sqlite3.Connection) -> int:
             row = db.execute(
                 "SELECT COUNT(*) FROM wake_runs WHERE day = ? AND trigger = 'agent'"
-                " AND status IN ('running', 'ok', 'pass') AND counts_as_turn = 1",
-                (day,),
+                " AND (status IN ('ok', 'pass') OR (? AND status = 'running'))"
+                " AND counts_as_turn = 1",
+                (day, include_running),
             ).fetchone()
             return int(row[0])
+
+        return await self._run(op)
+
+    async def agent_stats(self, agent_id: str, day: str) -> dict[str, Any]:
+        def op(db: sqlite3.Connection) -> dict[str, Any]:
+            totals = db.execute(
+                "SELECT COUNT(*) AS runs_today,"
+                " COUNT(CASE WHEN trigger = 'agent' AND status IN ('ok', 'pass')"
+                " AND counts_as_turn = 1 THEN 1 END) AS turns_today,"
+                " SUM(cost_usd) AS cost_today_usd"
+                " FROM wake_runs WHERE agent_id = ? AND day = ? AND status != 'running'",
+                (agent_id, day),
+            ).fetchone()
+            last_run = db.execute(
+                "SELECT started_at, finished_at, status, trigger FROM wake_runs"
+                " WHERE agent_id = ? AND status != 'running' ORDER BY id DESC LIMIT 1",
+                (agent_id,),
+            ).fetchone()
+            return {**dict(totals), "last_run": dict(last_run) if last_run else None}
+
+        return await self._run(op)
+
+    async def recent_runs(self, agent_id: str, limit: int) -> list[dict[str, Any]]:
+        def op(db: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = db.execute(
+                "SELECT id, trigger, started_at, finished_at, status, message_id, cost_usd, error"
+                " FROM wake_runs WHERE agent_id = ? AND status != 'running'"
+                " ORDER BY id DESC LIMIT ?",
+                (agent_id, limit),
+            )
+            return [dict(row) for row in rows]
 
         return await self._run(op)
 

@@ -48,6 +48,15 @@ def test_snapshot_and_message_fanout(client):
         assert snap["me"] == "alex"
         assert [m["id"] for m in snap["members"]] == ["alex", "willow"]
         assert snap["messages"] == [] and snap["has_more"] is False
+        assert snap["limits"] == {"turns_per_day": 20, "turns_used_today": 0}
+        assert snap["agents"] == {
+            "willow": {
+                "runs_today": 0,
+                "turns_today": 0,
+                "cost_today_usd": None,
+                "last_run": None,
+            }
+        }
         recv_until(b, "snapshot")
 
         a.send_json({"type": "message.send", "body": "  hi @willow  ", "client_id": "c1"})
@@ -181,6 +190,23 @@ def test_agent_reply_end_to_end(tmp_path, monkeypatch):
         deltas = [e for e in seen if e["type"] == "message.delta"]
         assert deltas and all(d["run_id"] == ev["run_id"] for d in deltas)
         assert ev["message"]["body"] == "heard: hello agent"
+        stats = recv_until(ws, "agent.stats")
+        assert stats["member_id"] == "willow" and stats["stats"]["runs_today"] == 1
+        ws.send_json({"type": "runs.list", "member_id": "willow"})
+        runs = recv_until(ws, "runs")
+        assert runs["member_id"] == "willow"
+        assert runs["runs"] == [
+            {
+                "id": ev["run_id"],
+                "trigger": "human",
+                "status": "ok",
+                "started_at": stats["stats"]["last_run"]["started_at"],
+                "finished_at": stats["stats"]["last_run"]["finished_at"],
+                "message_id": ev["message"]["id"],
+                "cost_usd": None,
+                "error": None,
+            }
+        ]
 
 
 def test_serves_built_frontend(tmp_path, monkeypatch):
@@ -208,6 +234,7 @@ def test_snapshot_room_and_live_activity(client):
         assert snap["room"] == {
             "name": "Lounge",
             "reactions": ["❤️", "😂", "👍", "🥺", "🌙", "☕"],
+            "quiet": False,
         }
         assert snap["activity"] == {"willow": "thinking"}
         assert snap["typing"] == ["willow"]
@@ -229,7 +256,7 @@ def test_reaction_toggle_fanout_snapshot_and_history(quiet_client):
         quiet_client.websocket_connect("/ws") as b,
     ):
         snap = recv_until(a, "snapshot")
-        assert snap["room"] == {"name": "客厅", "reactions": ["😂", "☕"]}
+        assert snap["room"] == {"name": "客厅", "reactions": ["😂", "☕"], "quiet": False}
         assert snap["activity"] == {}
         recv_until(b, "snapshot")
         a.send_json({"type": "message.send", "body": "hello"})
@@ -277,3 +304,95 @@ def test_reaction_errors_leave_socket_open(quiet_client, fields, code):
         assert recv_until(ws, "error")["code"] == code
         ws.send_json({"type": "reaction.toggle", "message_id": message_id, "emoji": "😂"})
         assert recv_until(ws, "reaction.updated")["reactions"] == {"😂": ["alex"]}
+
+
+def test_quiet_state_fans_out_and_survives_restart(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOUNGE_TOKEN", raising=False)
+    config = make_config(tmp_path)
+    with (
+        TestClient(create_app(config)) as c,
+        c.websocket_connect("/ws") as a,
+        c.websocket_connect("/ws") as b,
+    ):
+        room = recv_until(a, "snapshot")["room"]
+        recv_until(b, "snapshot")
+        a.send_json({"type": "room.quiet", "quiet": True})
+        for ws in (a, b):
+            assert recv_until(ws, "room.updated") == {
+                "type": "room.updated",
+                "room": {**room, "quiet": True},
+            }
+    with TestClient(create_app(config)) as c, c.websocket_connect("/ws") as ws:
+        assert recv_until(ws, "snapshot")["room"] == {**room, "quiet": True}
+        ws.send_json({"type": "message.send", "body": "still quiet"})
+        assert recv_until(ws, "message.created")["message"]["body"] == "still quiet"
+        c.portal.call(c.app.state.engine.idle)
+        ws.send_json({"type": "room.quiet", "quiet": False})
+        assert recv_until(ws, "room.updated")["room"] == room
+        c.portal.call(c.app.state.engine.idle)
+        ws.send_json({"type": "runs.list", "member_id": "willow"})
+        assert recv_until(ws, "runs")["runs"] == []
+
+
+def test_agent_wake_and_stop_over_websocket(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+
+    monkeypatch.delenv("LOUNGE_TOKEN", raising=False)
+    fake = str(Path(__file__).with_name("fake_agent.py"))
+    data = make_config(tmp_path).model_dump()
+    data["limits"]["agent_turns_per_day"] = 0
+    data["members"][1]["adapter"] = {
+        "type": "command",
+        "argv": [sys.executable, "-I", fake, "sleep"],
+    }
+    config = LoungeConfig.model_validate(data)
+    with TestClient(create_app(config)) as c, c.websocket_connect("/ws") as ws:
+        recv_until(ws, "snapshot")
+        ws.send_json({"type": "room.quiet", "quiet": True})
+        recv_until(ws, "room.updated")
+        ws.send_json({"type": "agent.wake", "member_id": "willow"})
+        assert recv_until(ws, "activity")["members"] == {"willow": "thinking"}
+        ws.send_json({"type": "agent.stop", "member_id": "willow"})
+        assert recv_until(ws, "message.discarded")["reason"] == "stopped"
+        assert recv_until(ws, "activity")["members"] == {}
+        assert recv_until(ws, "agent.stats")["stats"]["turns_today"] == 0
+        ws.send_json({"type": "runs.list", "member_id": "willow"})
+        (run,) = recv_until(ws, "runs")["runs"]
+        assert (run["status"], run["trigger"]) == ("stopped", "human")
+
+
+def test_runs_list_returns_ten_newest_finished_runs(client):
+    store = client.app.state.store
+    for i in range(1, 12):
+        run_id = client.portal.call(store.start_run, "willow", "human", "2026-12-07")
+        assert run_id == i
+        client.portal.call(store.finish_run, run_id, "pass")
+    client.portal.call(store.start_run, "willow", "human", "2026-12-07")
+
+    with client.websocket_connect("/ws") as ws:
+        assert recv_until(ws, "snapshot")["agents"]["willow"]["last_run"]["status"] == "pass"
+        ws.send_json({"type": "runs.list", "member_id": "willow"})
+        event = recv_until(ws, "runs")
+        assert event["member_id"] == "willow"
+        assert [run["id"] for run in event["runs"]] == list(range(11, 1, -1))
+
+
+def test_agent_control_errors_leave_socket_open(client):
+    with client.websocket_connect("/ws") as ws:
+        recv_until(ws, "snapshot")
+        for kind in ("agent.stop", "agent.wake", "runs.list"):
+            for member, code in [
+                (None, "bad_event"),
+                (5, "bad_event"),
+                ("alex", "rejected"),
+                ("unknown", "rejected"),
+            ]:
+                ws.send_json({"type": kind, "member_id": member})
+                assert recv_until(ws, "error")["code"] == code
+        for quiet in (None, 1, "true"):
+            ws.send_json({"type": "room.quiet", "quiet": quiet})
+            assert recv_until(ws, "error")["code"] == "bad_event"
+        ws.send_json({"type": "agent.stop", "member_id": "willow"})
+        ws.send_json({"type": "runs.list", "member_id": "willow"})
+        assert recv_until(ws, "runs")["runs"] == []

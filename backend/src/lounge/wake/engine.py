@@ -16,9 +16,9 @@ Rules (see guide/agents.md for the user-facing version):
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 from datetime import datetime
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from ..adapters import Adapter, AdapterError, Delta, Final, build_adapter
@@ -31,8 +31,10 @@ from .prompt import MarkerFilter, build_prompt, parse_reactions, parse_reply
 log = logging.getLogger(__name__)
 
 ROUND_KEY = "round_open"
+QUIET_KEY = "quiet"
 HUMAN = "human"
 AGENT = "agent"
+MANUAL = "manual"
 
 
 class WakeEngine:
@@ -53,31 +55,75 @@ class WakeEngine:
         }
         self._pending: dict[str, str] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
-        self._budget_lock = asyncio.Lock()
+        self._streams: dict[str, asyncio.Task[tuple[str, Final]]] = {}
+        self._schedule_lock = asyncio.Lock()
+        self._closing = False
+        self._quiet = False
+        self._quiet_replies: dict[str, bool] = {}
         self._tz = ZoneInfo(config.limits.timezone)
 
     # -- public ---------------------------------------------------------------
+
+    async def load_room_state(self) -> None:
+        self._quiet = await self.store.get_state(QUIET_KEY, "0") == "1"
+
+    def room_view(self) -> dict[str, Any]:
+        return {**self.config.room.model_dump(), "quiet": self._quiet}
+
+    async def set_quiet(self, quiet: bool) -> None:
+        async with self._schedule_lock:
+            if quiet == self._quiet:
+                return
+            await self.store.set_state(QUIET_KEY, "1" if quiet else "0")
+            self._quiet = quiet
+            if quiet:
+                self._pending.clear()
+                for agent_id in self._quiet_replies:
+                    self._quiet_replies[agent_id] = True
+            self.hub.broadcast({"type": "room.updated", "room": self.room_view()})
+
+    async def stats_snapshot(self) -> dict[str, Any]:
+        day = self._today()
+        return {
+            "limits": await self._limits_view(day),
+            "agents": {a.id: await self.store.agent_stats(a.id, day) for a in self.config.agents},
+        }
+
+    async def wake(self, agent_id: str) -> None:
+        async with self._schedule_lock:
+            await self.store.set_state(ROUND_KEY, "1")
+            self._schedule(agent_id, MANUAL)
+
+    async def stop(self, agent_id: str) -> None:
+        async with self._schedule_lock:
+            self._pending.pop(agent_id, None)
+            self._cancel_stream(agent_id, "stopped")
 
     async def on_message(self, message: Message) -> None:
         author = self.config.member(message.author)
         if author is None:
             return
-        if author.kind == "human":
-            await self.store.set_state(ROUND_KEY, "1")
-            for agent_id in self._targets(message, exclude=None):
-                self._schedule(agent_id, HUMAN)
-            return
+        async with self._schedule_lock:
+            if self._quiet or self._closing:
+                return
+            if author.kind == HUMAN:
+                await self.store.set_state(ROUND_KEY, "1")
+                for agent_id in self._targets(message, exclude=None):
+                    self._schedule(agent_id, HUMAN)
+                return
 
-        if message.meta.get("end"):
-            await self.store.set_state(ROUND_KEY, "0")
-            for agent_id, trigger in list(self._pending.items()):
-                if trigger == AGENT:
-                    del self._pending[agent_id]
-            return
-        if not await self.round_open():
-            return
-        for agent_id in self._targets(message, exclude=author.id):
-            self._schedule(agent_id, AGENT)
+            # Runs that overlapped quiet stay quiet even when they finish after unmuting.
+            if self._quiet_replies.get(author.id, False):
+                return
+            if message.meta.get("end"):
+                await self.store.set_state(ROUND_KEY, "0")
+                for agent_id, trigger in list(self._pending.items()):
+                    if trigger == AGENT:
+                        del self._pending[agent_id]
+                return
+            if await self.round_open():
+                for agent_id in self._targets(message, exclude=author.id):
+                    self._schedule(agent_id, AGENT)
 
     async def round_open(self) -> bool:
         return await self.store.get_state(ROUND_KEY, "1") == "1"
@@ -88,12 +134,12 @@ class WakeEngine:
             await asyncio.gather(*list(self._tasks.values()), return_exceptions=True)
 
     async def close(self) -> None:
-        self._pending.clear()
-        for task in list(self._tasks.values()):
-            task.cancel()
-        for task in list(self._tasks.values()):
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        async with self._schedule_lock:
+            self._closing = True
+            self._pending.clear()
+            for agent_id in self._streams:
+                self._cancel_stream(agent_id, "interrupted")
+        await self.idle()
 
     # -- scheduling -----------------------------------------------------------
 
@@ -103,47 +149,71 @@ class WakeEngine:
         return mentioned or agents
 
     def _schedule(self, agent_id: str, trigger: str) -> None:
-        if agent_id not in self.adapters:
+        if self._closing or agent_id not in self.adapters:
             return
-        # A human-triggered wake-up outranks an agent-triggered one: it is not counted.
-        if self._pending.get(agent_id) != HUMAN:
+        # Manual wakes also run without unread messages, so retain them when coalescing.
+        if trigger == MANUAL or self._pending.get(agent_id, AGENT) == AGENT:
             self._pending[agent_id] = trigger
         if agent_id not in self._tasks:
-            task = asyncio.create_task(self._drain(agent_id), name=f"wake:{agent_id}")
-            self._tasks[agent_id] = task
-            task.add_done_callback(lambda _t, a=agent_id: self._tasks.pop(a, None))
+            self._tasks[agent_id] = asyncio.create_task(
+                self._drain(agent_id), name=f"wake:{agent_id}"
+            )
 
     async def _drain(self, agent_id: str) -> None:
         agent = self.config.member(agent_id)
         assert agent is not None
-        while (trigger := self._pending.pop(agent_id, None)) is not None:
-            try:
-                await self._wake(agent, trigger)
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001 - keep the engine alive for the next message
-                log.exception("wake-up of %s crashed", agent_id)
+        try:
+            while agent_id in self._pending:
+                try:
+                    await self._wake(agent)
+                except Exception:  # noqa: BLE001 - keep the engine alive for the next message
+                    log.exception("wake-up of %s crashed", agent_id)
+        finally:
+            self._tasks.pop(agent_id)
+
+    def _cancel_stream(self, agent_id: str, status: str) -> None:
+        stream = self._streams.get(agent_id)
+        if stream is not None and not stream.cancelling():
+            stream.cancel(status)
 
     # -- one wake-up ----------------------------------------------------------
 
     def _today(self) -> str:
         return datetime.now(self._tz).date().isoformat()
 
-    async def _wake(self, agent: MemberConfig, trigger: str) -> None:
-        cursor = await self.store.get_cursor(agent.id)
+    async def _limits_view(self, day: str) -> dict[str, int]:
+        return {
+            "turns_per_day": self.config.limits.agent_turns_per_day,
+            "turns_used_today": await self.store.agent_turns_on(day, include_running=False),
+        }
+
+    async def _batch(self, agent_id: str, manual: bool) -> tuple[list[Message], int | None]:
+        cursor = await self.store.get_cursor(agent_id)
+        page = self.config.limits.history_page_size
         if cursor is None:
             # First wake-up: give the agent the latest page as context.
-            batch = await self.store.messages_before(None, self.config.limits.history_page_size)
+            batch = await self.store.messages_before(None, page)
         else:
             batch = await self.store.messages_after(cursor)
-        new = [m for m in batch if m.author != agent.id]
-        if not new:
-            return
-        upto = batch[-1].id
+        upto = batch[-1].id if batch else None
+        messages = [m for m in batch if m.author != agent_id]
+        if manual and not messages and cursor is not None:
+            # Only revisit already-seen history; messages arriving now belong to the next batch.
+            recent = await self.store.messages_before(cursor + 1, page)
+            messages = [m for m in recent if m.author != agent_id]
+        return messages, upto
 
-        day = self._today()
+    async def _wake(self, agent: MemberConfig) -> None:
         turns_left: int | None = None
-        async with self._budget_lock:
+        async with self._schedule_lock:
+            queued = self._pending.pop(agent.id, None)
+            if queued is None:
+                return
+            messages, upto = await self._batch(agent.id, manual=queued == MANUAL)
+            if not messages and queued != MANUAL:
+                return
+            day = self._today()
+            trigger = HUMAN if queued == MANUAL else queued
             if trigger == AGENT:
                 if not await self.round_open():
                     return
@@ -154,52 +224,89 @@ class WakeEngine:
                     return
                 turns_left = cap - used - 1
             run_id = await self.store.start_run(agent.id, trigger, day)
+            self._quiet_replies[agent.id] = self._quiet
 
+        await self._run(agent, run_id, trigger, messages, upto, turns_left)
+
+    async def _run(
+        self,
+        agent: MemberConfig,
+        run_id: int,
+        trigger: str,
+        messages: list[Message],
+        upto: int | None,
+        turns_left: int | None,
+    ) -> None:
         self.hub.set_typing(agent.id, True)
         self.hub.set_activity(agent.id, "thinking")
+        counts_as_turn = False
+        timeout = agent.adapter.timeout_seconds if agent.adapter else 300
         try:
-            await self._respond(agent, run_id, new, upto, turns_left)
+            persona = self._read_persona(agent)
+            prompt = build_prompt(self.config, agent, messages, persona, turns_left)
+            stream = asyncio.create_task(self._stream(agent.id, run_id, prompt, timeout))
+            self._streams[agent.id] = stream
+            try:
+                text, final = await stream
+            finally:
+                del self._streams[agent.id]
+            # Keep cancellation away from the writes that publish the reply.
+            counts_as_turn = await self._respond(agent, run_id, messages, upto, text, final)
         except TimeoutError:
-            timeout = agent.adapter.timeout_seconds if agent.adapter else 300
             await self._fail(agent.id, run_id, "timeout", f"no reply within {timeout}s")
-        except asyncio.CancelledError:
-            await self._fail(agent.id, run_id, "interrupted", "lounge shut down")
-            raise
+        except asyncio.CancelledError as exc:
+            if exc.args == ("stopped",):
+                await self.store.finish_run(
+                    run_id, "stopped", counts_as_turn=False, seen_through=upto
+                )
+                self._discard(agent.id, run_id, reason="stopped")
+            else:
+                await self._fail(agent.id, run_id, "interrupted", "lounge shut down")
         except Exception as exc:  # noqa: BLE001 - record failed runs and discard their drafts
             await self._fail(agent.id, run_id, "error", str(exc))
             if not isinstance(exc, AdapterError):
                 log.exception("reply processing for %s failed", agent.id)
         finally:
+            del self._quiet_replies[agent.id]
             self.hub.set_typing(agent.id, False)
             self.hub.set_activity(agent.id, None)
+
+        day = self._today()
+        stats = await self.store.agent_stats(agent.id, day)
+        self.hub.broadcast({"type": "agent.stats", "member_id": agent.id, "stats": stats})
+        if trigger == AGENT and counts_as_turn:
+            async with self._schedule_lock:
+                self.hub.broadcast({"type": "limits", "limits": await self._limits_view(day)})
 
     async def _respond(
         self,
         agent: MemberConfig,
         run_id: int,
-        new: list[Message],
-        upto: int,
-        turns_left: int | None,
-    ) -> None:
-        persona = self._read_persona(agent)
-        prompt = build_prompt(self.config, agent, new, persona, turns_left)
-        timeout = agent.adapter.timeout_seconds if agent.adapter else 300
-        text, final = await asyncio.wait_for(self._stream(agent.id, run_id, prompt), timeout)
+        messages: list[Message],
+        upto: int | None,
+        text: str,
+        final: Final,
+    ) -> bool:
         # Preserve the legacy typing event order: idle before the final message is posted.
         self.hub.set_typing(agent.id, False)
         cost = await self._run_cost(agent.id, final)
         text, reactions = parse_reactions(text)
         body, ended = parse_reply(text)
         for target, emoji in reactions:
+            if target is None:
+                if not messages:
+                    continue
+                target = messages[-1].id
             try:
-                await self.chat.react(agent.id, target if target is not None else new[-1].id, emoji)
+                await self.chat.react(agent.id, target, emoji)
             except ChatError:
                 continue  # Invalid emoji and missing targets are quiet no-ops for agents.
-        await self.store.set_cursor(agent.id, upto)
+        if upto is not None:
+            await self.store.set_cursor(agent.id, upto)
         if not body:
             await self.store.finish_run(run_id, "pass", cost_usd=cost, counts_as_turn=not reactions)
-            self.hub.broadcast({"type": "message.discarded", "run_id": run_id, "author": agent.id})
-            return
+            self._discard(agent.id, run_id)
+            return not reactions
         message = await self.chat.post(
             agent.id,
             body,
@@ -207,6 +314,7 @@ class WakeEngine:
             extra_event={"run_id": run_id},
         )
         await self.store.finish_run(run_id, "ok", message_id=message.id, cost_usd=cost)
+        return True
 
     async def _run_cost(self, agent_id: str, final: Final) -> float | None:
         if final.cost_usd is None or not final.cost_is_cumulative:
@@ -219,36 +327,45 @@ class WakeEngine:
         delta = final.cost_usd - float(previous)
         return round(delta, 6) if delta >= 0 else None
 
-    async def _stream(self, agent_id: str, run_id: int, prompt: str) -> tuple[str, Final]:
+    async def _stream(
+        self, agent_id: str, run_id: int, prompt: str, timeout_seconds: float
+    ) -> tuple[str, Final]:
         final: Final | None = None
         shown = MarkerFilter()
         started = False
-        async for event in self.adapters[agent_id].run(prompt):
-            if isinstance(event, Delta):
-                text = shown.feed(event.text)
-                if not started:
-                    text = text.lstrip()
-                if text:
-                    started = True
-                    self.hub.set_activity(agent_id, "typing")
-                    self.hub.broadcast(
-                        {
-                            "type": "message.delta",
-                            "run_id": run_id,
-                            "author": agent_id,
-                            "text": text,
-                        }
-                    )
-            else:
-                final = event
+        async with asyncio.timeout(timeout_seconds):
+            async for event in self.adapters[agent_id].run(prompt):
+                if isinstance(event, Delta):
+                    text = shown.feed(event.text)
+                    if not started:
+                        text = text.lstrip()
+                    if text:
+                        started = True
+                        self.hub.set_activity(agent_id, "typing")
+                        self.hub.broadcast(
+                            {
+                                "type": "message.delta",
+                                "run_id": run_id,
+                                "author": agent_id,
+                                "text": text,
+                            }
+                        )
+                else:
+                    final = event
         if final is None:
             raise AdapterError("adapter finished without a reply")
         return final.text, final
 
     async def _fail(self, agent_id: str, run_id: int, status: str, error: str) -> None:
         log.warning("wake-up of %s failed (%s): %s", agent_id, status, error)
-        await self.store.finish_run(run_id, status, error=error)
-        self.hub.broadcast({"type": "message.discarded", "run_id": run_id, "author": agent_id})
+        await self.store.finish_run(run_id, status, error=error, counts_as_turn=False)
+        self._discard(agent_id, run_id)
+
+    def _discard(self, agent_id: str, run_id: int, *, reason: str | None = None) -> None:
+        event = {"type": "message.discarded", "run_id": run_id, "author": agent_id}
+        if reason is not None:
+            event["reason"] = reason
+        self.hub.broadcast(event)
 
     def _read_persona(self, agent: MemberConfig) -> str | None:
         if agent.persona_file is None:

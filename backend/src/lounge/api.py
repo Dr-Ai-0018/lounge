@@ -65,6 +65,7 @@ def create_app(config: LoungeConfig) -> FastAPI:
         app.state.hub = hub
         chat = ChatService(config, store, hub)
         engine = WakeEngine(config, store, hub, chat)
+        await engine.load_room_state()
         chat.listeners.append(engine)
         app.state.chat = chat
         app.state.engine = engine
@@ -93,6 +94,7 @@ def create_app(config: LoungeConfig) -> FastAPI:
 
         hub: Hub = app.state.hub
         store: Store = app.state.store
+        engine: WakeEngine = app.state.engine
         me = config.human.id
         page = config.limits.history_page_size
 
@@ -104,14 +106,16 @@ def create_app(config: LoungeConfig) -> FastAPI:
         try:
             recent = await store.messages_before(None, page + 1)
             shown = recent[-page:]
+            stats = await engine.stats_snapshot()
             snapshot = {
                 "type": "snapshot",
                 "me": me,
-                "room": config.room.model_dump(),
+                "room": engine.room_view(),
                 "members": member_view(config),
                 "online": hub.online(),
                 "typing": hub.typing(),
                 "activity": hub.activity(),
+                **stats,
                 "messages": [m.to_dict() for m in shown],
                 "has_more": len(recent) > page,
             }
@@ -136,6 +140,7 @@ def create_app(config: LoungeConfig) -> FastAPI:
         hub: Hub = app.state.hub
         chat: ChatService = app.state.chat
         store: Store = app.state.store
+        engine: WakeEngine = app.state.engine
         if not isinstance(event, dict):
             send_error(client, "bad_event", "event must be a JSON object")
             return
@@ -165,6 +170,28 @@ def create_app(config: LoungeConfig) -> FastAPI:
                 send_error(client, "rejected", str(exc))
         elif kind == "typing":
             hub.set_typing(me, bool(event.get("on")), ttl=HUMAN_TYPING_TTL)
+        elif kind == "room.quiet":
+            quiet = event.get("quiet")
+            if not isinstance(quiet, bool):
+                send_error(client, "bad_event", "room.quiet needs a boolean quiet")
+                return
+            await engine.set_quiet(quiet)
+        elif kind in ("agent.stop", "agent.wake", "runs.list"):
+            member_id = event.get("member_id")
+            if not isinstance(member_id, str):
+                send_error(client, "bad_event", f"{kind} needs a string member_id")
+                return
+            member = config.member(member_id)
+            if member is None or member.kind != "agent":
+                send_error(client, "rejected", f"{member_id!r} is not an agent")
+                return
+            if kind == "agent.stop":
+                await engine.stop(member_id)
+            elif kind == "agent.wake":
+                await engine.wake(member_id)
+            else:
+                runs = await store.recent_runs(member_id, 10)
+                client.push({"type": "runs", "member_id": member_id, "runs": runs})
         elif kind == "history.before":
             before = event.get("before_id")
             if type(before) is not int:
