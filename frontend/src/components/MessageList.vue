@@ -3,7 +3,6 @@ import { computed, nextTick, onBeforeUnmount, onBeforeUpdate, onMounted, onUpdat
 import type { ChatRow, RoomStore } from '../stores/room'
 import MessageItem from './MessageItem.vue'
 import { buildTimeline } from '../lib/timeline'
-import { initials, memberColor } from '../lib/presentation'
 import { reducedMotion } from '../lib/motion'
 
 const props = defineProps<{ room: RoomStore }>()
@@ -39,14 +38,6 @@ function onScroll() {
   if (element.scrollTop <= 48) props.room.loadHistory()
 }
 
-// Someone typing (or an agent thinking) who has no streaming draft on screen yet.
-const typers = computed(() => {
-  const streaming = new Set(rows.value.filter((row) => row.draft).map((row) => row.author))
-  return props.room.state.typing
-    .filter((id) => id !== props.room.state.me && !streaming.has(id))
-    .map((id) => ({ member: props.room.member(id), thinking: props.room.state.activity[id] === 'thinking' }))
-})
-
 const timeline = computed(() => {
   const room = props.room.roomName.value
   return buildTimeline(rows.value, {
@@ -78,7 +69,6 @@ watch(() => ({
   history: props.room.state.historyVersion,
   signature: rows.value.map((row) => `${row.key}:${row.body}:${row.delivery}`).join('\0'),
   tail: rows.value.at(-1)?.key,
-  typers: typers.value.map((typer) => typer.member.id).join(','),
 }), async (value, previous) => {
   const element = scroller.value
   if (!element) return
@@ -246,15 +236,6 @@ defineExpose({ goBottom })
           />
           </template>
         </template>
-        <TransitionGroup name="typing" tag="div" class="typing-rows">
-          <div v-for="{ member, thinking } in typers" :key="member.id" class="typing-row" :class="{ thinking }" :style="{ '--member-color': memberColor(member) }">
-            <span class="avatar" aria-hidden="true">{{ initials(member.display_name) }}</span>
-            <span class="typing-bubble" role="img" :aria-label="`${member.display_name}${thinking ? '在想' : '正在输入'}`">
-              <i /><i /><i />
-            </span>
-            <span v-if="thinking" class="typing-note" aria-hidden="true">在想…</span>
-          </div>
-        </TransitionGroup>
       </div>
     </div>
     <div v-if="notice" class="list-notice" role="status">{{ notice }}<button class="text-button" aria-label="关闭提示" @click="notice = ''">关闭</button></div>
@@ -286,7 +267,8 @@ defineExpose({ goBottom })
 .message-feed {
   max-width: 920px;
   margin: 0 auto;
-  padding: 0 var(--space-5) var(--space-4);
+  /* Room at the bottom for the typing bar that floats above the composer. */
+  padding: 0 var(--space-5) 34px;
 }
 
 .history-status {
@@ -421,80 +403,6 @@ defineExpose({ goBottom })
   animation-play-state: paused !important;
 }
 
-.typing-rows {
-  position: relative;
-}
-
-/* Typing: a small bubble of three breathing dots beside the typer's avatar. */
-.typing-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 14px;
-}
-
-.typing-bubble {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 36px;
-  padding: 0 14px;
-  border-radius: var(--radius) var(--radius) var(--radius) var(--radius-tight);
-  background: var(--bubble);
-  box-shadow: var(--shadow);
-}
-
-.typing-bubble i {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--muted);
-  opacity: 0.5;
-  animation: typing-dot 1.2s ease-in-out infinite;
-}
-
-.typing-bubble i:nth-child(2) { animation-delay: 0.15s; }
-.typing-bubble i:nth-child(3) { animation-delay: 0.3s; }
-
-/* Thinking: the dots glow slowly, like a lamp breathing, instead of bouncing. */
-.typing-row.thinking .typing-bubble i {
-  background: var(--accent-strong);
-  animation: thinking-dot 1.8s ease-in-out infinite;
-}
-
-.typing-row.thinking .typing-bubble i:nth-child(2) { animation-delay: 0.3s; }
-.typing-row.thinking .typing-bubble i:nth-child(3) { animation-delay: 0.6s; }
-
-.typing-note {
-  color: var(--muted);
-  font-size: 12px;
-}
-
-@keyframes thinking-dot {
-  0%, 100% { opacity: 0.25; }
-  50% { opacity: 0.85; }
-}
-
-@keyframes typing-dot {
-  0%, 60%, 100% { opacity: 0.35; transform: translateY(0); }
-  30% { opacity: 0.9; transform: translateY(-3px); }
-}
-
-.typing-enter-active,
-.typing-leave-active {
-  transition: opacity 0.15s ease, transform 0.15s ease;
-}
-
-.typing-enter-from,
-.typing-leave-to {
-  opacity: 0;
-  transform: translateY(6px);
-}
-
-.typing-leave-active {
-  position: absolute;
-}
-
 .list-notice {
   position: absolute;
   bottom: var(--space-4);
@@ -510,12 +418,6 @@ defineExpose({ goBottom })
 @media (max-width: 600px) {
   .message-feed {
     padding-inline: var(--space-3);
-  }
-
-  .typing-row .avatar {
-    width: 30px;
-    height: 30px;
-    font-size: 12px;
   }
 
   .to-bottom {

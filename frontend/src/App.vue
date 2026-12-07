@@ -8,6 +8,7 @@ import RoomInfo from './components/RoomInfo.vue'
 import MessageList from './components/MessageList.vue'
 import Composer from './components/Composer.vue'
 import Login from './components/Login.vue'
+import TypingBar from './components/TypingBar.vue'
 import { createRoomStore } from './stores/room'
 import type { ChatRow } from './stores/room'
 
@@ -70,11 +71,14 @@ onBeforeUnmount(room.stop)
       <Transition name="notice">
         <div v-if="room.state.notice" class="notice-toast" role="status">{{ room.state.notice }}</div>
       </Transition>
-      <div v-if="room.state.room?.quiet" class="quiet-strip">
-        <span>🌙 客厅静音中：消息照常保存，但不会叫醒 AI</span>
-        <button class="text-button" @click="room.setQuiet(false)">解除</button>
+      <div class="composer-dock">
+        <TypingBar :room="room" />
+        <div v-if="room.state.room?.quiet" class="quiet-strip">
+          <span>🌙 客厅静音中：消息照常保存，但不会叫醒 AI</span>
+          <button class="text-button" @click="room.setQuiet(false)">解除</button>
+        </div>
+        <Composer :room="room" @sent="onSent" />
       </div>
-      <Composer :room="room" @sent="onSent" />
     </main>
     <SidePanel :title="panelTitle" :open="panel !== null" @close="panel = null">
       <RoomInfo v-if="panel?.kind === 'room'" :room="room" />

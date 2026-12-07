@@ -605,6 +605,11 @@ kbd {
   transform: translateX(18px);
 }
 
+.composer-dock {
+  position: relative;
+  flex: none;
+}
+
 .quiet-strip {
   display: flex;
   align-items: center;

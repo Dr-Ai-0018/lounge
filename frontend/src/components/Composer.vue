@@ -14,9 +14,15 @@ const focused = ref(false)
 const dismissed = ref(false)
 const selected = ref(0)
 const composing = ref(false)
-let lastTyping = -Infinity
+// Others see "正在输入" once you have sat in the box for a moment or touched the text, and it
+// goes away after a stretch with no edits (typing, deleting, IME composition all count).
+const FOCUS_DELAY = 2000
+const IDLE_AFTER = 10_000
+const HEARTBEAT = 3000 // the server forgets a typing state after 6 s
+let lastActivity = 0
 let typingActive = false
-let idleTimer: ReturnType<typeof setTimeout> | undefined
+let heartbeat: ReturnType<typeof setInterval> | undefined
+let focusTimer: ReturnType<typeof setTimeout> | undefined
 
 const mention = computed(() => {
   if (!focused.value || dismissed.value || composing.value) return null
@@ -48,24 +54,20 @@ function resize() {
 }
 
 function stopTyping() {
-  clearTimeout(idleTimer)
+  clearInterval(heartbeat)
+  clearTimeout(focusTimer)
   if (typingActive) props.room.setTyping(false)
   typingActive = false
 }
 
 function updateTyping() {
-  clearTimeout(idleTimer)
-  if (!text.value.trim()) {
-    stopTyping()
-    return
-  }
-  const now = Date.now()
-  if (now - lastTyping >= 3000 && props.room.state.connection === 'connected') {
-    props.room.setTyping(true)
-    lastTyping = now
-    typingActive = true
-  }
-  idleTimer = setTimeout(stopTyping, 4500)
+  lastActivity = Date.now()
+  if (typingActive) return
+  typingActive = props.room.setTyping(true)
+  if (!typingActive) return
+  heartbeat = setInterval(() => {
+    if (Date.now() - lastActivity >= IDLE_AFTER || !props.room.setTyping(true)) stopTyping()
+  }, HEARTBEAT)
 }
 
 function onInput() {
@@ -82,6 +84,8 @@ function updateCaret() {
 function onFocus() {
   focused.value = true
   updateCaret()
+  clearTimeout(focusTimer)
+  focusTimer = setTimeout(() => { if (focused.value) updateTyping() }, FOCUS_DELAY)
 }
 
 function onBlur() {
@@ -113,7 +117,6 @@ async function send() {
   text.value = ''
   dismissed.value = true
   stopTyping()
-  props.room.setTyping(false)
   await nextTick()
   resize()
   input.value?.focus()
@@ -189,6 +192,7 @@ onBeforeUnmount(stopTyping)
         @focus="onFocus"
         @blur="onBlur"
         @compositionstart="composing = true"
+        @compositionupdate="updateTyping"
         @compositionend="onCompositionEnd"
       />
       <button class="send-button" :disabled="!room.state.loaded || !text.trim() || composing" aria-label="发送消息" title="发送消息" @click="send">
