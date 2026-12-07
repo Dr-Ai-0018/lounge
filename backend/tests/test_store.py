@@ -141,7 +141,8 @@ def test_simultaneous_toggles_are_atomic(store):
     run(go())
 
 
-def test_legacy_database_upgrade_preserves_history_and_turns(tmp_path):
+@pytest.mark.parametrize("has_counts_as_turn", [False, True])
+def test_legacy_database_upgrade_preserves_history_and_turns(tmp_path, has_counts_as_turn):
     db = sqlite3.connect(tmp_path / "lounge.db")
     db.executescript("""
         CREATE TABLE messages (
@@ -169,6 +170,15 @@ def test_legacy_database_upgrade_preserves_history_and_turns(tmp_path):
         INSERT INTO wake_runs (agent_id, trigger, day, started_at, status)
             VALUES ('a', 'agent', '2026-12-05', '2026-12-05', 'pass');
     """)
+    if has_counts_as_turn:
+        db.execute("ALTER TABLE wake_runs ADD COLUMN counts_as_turn INTEGER NOT NULL DEFAULT 1")
+        db.execute(
+            "INSERT INTO wake_runs (agent_id, trigger, day, started_at, status, counts_as_turn)"
+            " VALUES ('a', 'agent', '2026-12-05', '2026-12-05', 'pass', 0)"
+        )
+    db.execute("UPDATE wake_runs SET message_id = 1, cost_usd = 0.01 WHERE id = 1")
+    db.execute("UPDATE sqlite_sequence SET seq = 10 WHERE name = 'wake_runs'")
+    db.commit()
     db.close()
 
     async def go(store):
@@ -176,7 +186,10 @@ def test_legacy_database_upgrade_preserves_history_and_turns(tmp_path):
         assert await store.agent_turns_on("2026-12-05") == 1
         assert await store.react(1, "a", "😂") == {"😂": ["a"]}
         reaction_run = await store.start_run("a", "agent", "2026-12-05")
+        assert reaction_run == 11
         await store.finish_run(reaction_run, "pass", counts_as_turn=False)
+        stopped = await store.start_run("a", "agent", "2026-12-05")
+        await store.finish_run(stopped, "stopped", counts_as_turn=False, seen_through=1)
         assert await store.agent_turns_on("2026-12-05") == 1
 
     s = Store(tmp_path)
@@ -188,5 +201,49 @@ def test_legacy_database_upgrade_preserves_history_and_turns(tmp_path):
     try:
         assert run(s.get_message(1)).reactions == {"😂": ["a"]}
         assert run(s.agent_turns_on("2026-12-05")) == 1
+        runs = run(s.recent_runs("a", 10))
+        assert runs[0]["status"] == "stopped"
+        assert runs[-1]["id"] == 1 and runs[-1]["message_id"] == 1
+        assert runs[-1]["cost_usd"] == 0.01
+        assert run(s.get_cursor("a")) == 1
     finally:
         s.close()
+
+
+def test_stats_count_finished_runs_known_costs_and_only_charged_turns(store):
+    async def go():
+        day = "2026-12-05"
+        empty = {"runs_today": 0, "turns_today": 0, "cost_today_usd": None, "last_run": None}
+        assert await store.agent_stats("a", day) == empty
+        for trigger, status, cost, counts in [
+            ("human", "ok", 0.02, True),
+            ("agent", "pass", 0.01, True),
+            ("agent", "pass", None, False),
+            ("agent", "timeout", None, True),
+            ("agent", "stopped", None, False),
+            ("agent", "interrupted", None, True),
+            ("agent", "error", None, True),
+        ]:
+            run_id = await store.start_run("a", trigger, day)
+            await store.finish_run(run_id, status, cost_usd=cost, counts_as_turn=counts)
+        await store.start_run("a", "agent", day)
+        other = await store.start_run("b", "agent", day)
+        await store.finish_run(other, "ok", cost_usd=0.0)
+
+        last_run = (await store.recent_runs("a", 1))[0]
+        assert await store.agent_stats("a", day) == {
+            "runs_today": 7,
+            "turns_today": 1,
+            "cost_today_usd": pytest.approx(0.03),
+            "last_run": {
+                k: last_run[k] for k in ("started_at", "finished_at", "status", "trigger")
+            },
+        }
+        assert last_run["status"] == "error"
+        assert (await store.agent_stats("b", day))["cost_today_usd"] == 0.0
+        assert await store.agent_stats("a", "2026-12-06") == {
+            **empty,
+            "last_run": (await store.agent_stats("a", day))["last_run"],
+        }
+
+    run(go())

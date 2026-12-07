@@ -282,7 +282,7 @@ async def test_agent_reactions_resolve_ids_and_last_new_message(tmp_path):
     await store.add_message("alex", "old")
     await store.add_message("rowan", "newest from others")
     await store.add_message("willow", "own latest message")
-    await engine._wake(config.member("willow"), "human")
+    await engine.wake("willow")
     await engine.idle()
     messages = await store.messages_after(0)
     assert [m.reactions for m in messages] == [{"☕": ["willow"]}, {"😂": ["willow"]}, {}, {}]
@@ -449,8 +449,140 @@ async def test_agent_reaction_tolerates_missing_variation_selector(tmp_path):
     willow = Scripted(always("[[react:❤]]"))
     config, store, chat, engine, rec = make(tmp_path, {"willow": willow})
     await store.add_message("alex", "love this")
-    await engine._wake(config.member("willow"), "human")
+    await engine.wake("willow")
     await engine.idle()
     (message,) = await store.messages_after(0)
     assert message.reactions == {"❤️": ["willow"]}
+    store.close()
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_stop_drops_draft_and_queued_wake_but_keeps_unseen_messages(tmp_path, streaming):
+    class Stoppable:
+        ready = asyncio.Event()
+        cancelled = False
+
+        async def run(self, prompt):
+            try:
+                if streaming:
+                    yield Delta("draft")
+                self.ready.set()
+                await asyncio.Event().wait()
+            finally:
+                self.cancelled = True
+
+    willow = Stoppable()
+    _, store, chat, engine, rec = make(tmp_path, {"willow": willow}, turns=1)
+    first = await chat.post("rowan", "zq-seen @willow")
+    await asyncio.wait_for(willow.ready.wait(), 1)
+    assert engine.hub.activity() == {"willow": "typing" if streaming else "thinking"}
+    assert await store.agent_turns_on(engine._today()) == 1
+    assert (await engine.stats_snapshot())["limits"]["turns_used_today"] == 0
+    assert await store.recent_runs("willow", 10) == []
+
+    await chat.post("alex", "zq-unseen @willow")
+    await engine.stop("willow")
+    await engine.stop("willow")
+    await engine.idle()
+    (stopped,) = await store.recent_runs("willow", 10)
+    assert willow.cancelled
+    assert stopped["status"] == "stopped" and stopped["trigger"] == "agent"
+    assert stopped["message_id"] is None and stopped["error"] is None
+    assert rec.of("message.discarded") == [
+        {
+            "type": "message.discarded",
+            "run_id": stopped["id"],
+            "author": "willow",
+            "reason": "stopped",
+        }
+    ]
+    assert len(rec.of("message.delta")) == int(streaming)
+    assert len(await store.messages_after(0)) == 2
+    assert await store.get_cursor("willow") == first.id
+    assert engine.hub.activity() == {} and engine.hub.typing() == []
+    stats = rec.of("agent.stats")[0]["stats"]
+    assert stats["runs_today"] == 1 and stats["turns_today"] == 0
+    assert stats["last_run"]["status"] == "stopped"
+    assert rec.of("limits") == []
+    assert await store.agent_turns_on(engine._today()) == 0
+
+    replacement = Scripted(always("[[pass]]"))
+    engine.adapters["willow"] = replacement
+    await engine.stop("willow")  # Idle stop must leave the cursor and stats alone.
+    assert await store.get_cursor("willow") == first.id
+    assert len(rec.of("agent.stats")) == 1
+    await chat.post("rowan", "zq-next @willow")
+    await engine.idle()
+    (prompt,) = replacement.prompts
+    assert "zq-seen" not in prompt and "zq-unseen" in prompt and "zq-next" in prompt
+    assert rec.of("limits") == [
+        {"type": "limits", "limits": {"turns_per_day": 1, "turns_used_today": 1}}
+    ]
+    store.close()
+
+
+@pytest.mark.parametrize("unmute_before_reply", [False, True])
+async def test_quiet_drops_queued_wakes_and_suppresses_in_flight_replies(
+    tmp_path, unmute_before_reply
+):
+    gate = asyncio.Event()
+    willow = Scripted(always("late reply @rowan"), gate=gate)
+    rowan = Scripted(always("[[pass]]"))
+    _, store, chat, engine, rec = make(tmp_path, {"willow": willow, "rowan": rowan})
+    await chat.post("alex", "first @willow")
+    await asyncio.wait_for(willow.started.wait(), 1)
+    await chat.post("alex", "queued @willow")
+    await engine.wake("willow")
+    await engine.set_quiet(True)
+    await chat.post("alex", "zq-muted")
+    if unmute_before_reply:
+        await engine.set_quiet(False)
+    gate.set()
+    await engine.idle()
+    if not unmute_before_reply:
+        await engine.set_quiet(False)
+        await engine.idle()
+    assert len(willow.prompts) == 1
+    assert rowan.prompts == []
+    assert (await bodies(store))[-2:] == [("alex", "zq-muted"), ("willow", "late reply @rowan")]
+    assert [event["room"]["quiet"] for event in rec.of("room.updated")] == [True, False]
+
+    await chat.post("alex", "fresh @rowan")
+    await engine.idle()
+    assert len(rowan.prompts) == 1 and "zq-muted" in rowan.prompts[0]
+    store.close()
+
+
+async def test_manual_wake_coalesces_and_runs_in_quiet_with_no_unread_messages(tmp_path):
+    gate = asyncio.Event()
+    willow = Scripted(always("[[pass]]"), gate=gate)
+    rowan = Scripted(always("[[pass]]"))
+    _, store, chat, engine, rec = make(tmp_path, {"willow": willow, "rowan": rowan}, turns=0)
+    await engine.set_quiet(True)
+    await chat.post("alex", "zq-context")
+    await engine.wake("willow")
+    await asyncio.wait_for(willow.started.wait(), 1)
+    await engine.wake("willow")
+    await engine.wake("willow")
+    gate.set()
+    await engine.idle()
+    assert len(willow.prompts) == 2
+    assert all("zq-context" in prompt for prompt in willow.prompts)
+    assert rowan.prompts == []
+    stats = (await engine.stats_snapshot())["agents"]["willow"]
+    assert stats["runs_today"] == 2 and stats["turns_today"] == 0
+    assert stats["cost_today_usd"] == pytest.approx(0.02)
+    assert stats["last_run"]["trigger"] == "human"
+    assert len(rec.of("agent.stats")) == 2 and rec.of("limits") == []
+    store.close()
+
+
+async def test_manual_wake_runs_in_empty_room(tmp_path):
+    willow = Scripted(always("[[react:😂]]"))
+    _, store, _, engine, _ = make(tmp_path, {"willow": willow}, turns=0)
+    await engine.wake("willow")
+    await engine.idle()
+    (run,) = await store.recent_runs("willow", 10)
+    assert run["status"] == "pass"
+    assert await store.get_cursor("willow") is None
     store.close()

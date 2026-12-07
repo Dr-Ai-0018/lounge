@@ -37,9 +37,13 @@ class Process:
         )
         assert self.proc.stdin and self.proc.stderr
         self._stderr_task = asyncio.create_task(self.proc.stderr.read())
-        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-            self.proc.stdin.write(self.stdin_text.encode("utf-8"))
-            await self.proc.stdin.drain()
+        try:
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                self.proc.stdin.write(self.stdin_text.encode("utf-8"))
+                await self.proc.stdin.drain()
+        except asyncio.CancelledError:
+            await self.__aexit__()
+            raise
         self.proc.stdin.close()
         return self
 
