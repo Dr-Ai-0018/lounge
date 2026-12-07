@@ -1,6 +1,7 @@
 import { computed, reactive } from 'vue'
 import type { Activity, AgentStats, Limits, Member, Message, Room, Run, RunId, ServerEvent } from '../lib/protocol'
 import { createRoomSocket } from '../lib/socket'
+import { logout, sessionState } from '../lib/auth'
 import type { ConnectionState } from '../lib/socket'
 
 export interface ChatRow extends Omit<Message, 'id'> {
@@ -16,6 +17,10 @@ export interface ChatRow extends Omit<Message, 'id'> {
 export function createRoomStore() {
   const state = reactive({
     connection: 'connecting' as ConnectionState,
+    /** checking: asking the server; login: the login page is shown; in: connected or connecting. */
+    auth: 'checking' as 'checking' | 'login' | 'in',
+    /** The server asks for a login, so signing out means something. */
+    authEnabled: false,
     loaded: false,
     me: '',
     room: null as Room | null,
@@ -50,6 +55,11 @@ export function createRoomStore() {
 
   const socket = createRoomSocket({
     onEvent: receive,
+    onUnauthorized() {
+      state.auth = 'login'
+      state.loaded = false
+      state.connection = 'connecting'
+    },
     onState(connection) {
       state.connection = connection
       if (connection === 'disconnected') {
@@ -323,7 +333,24 @@ export function createRoomStore() {
       type: 'typing',
       on,
     }),
-    start: socket.start,
+    async start() {
+      state.auth = 'checking'
+      let session: 'in' | 'out' | 'off' = state.authEnabled ? 'in' : 'off'
+      try {
+        session = await sessionState()
+      } catch {
+        // Offline or the server is restarting: the socket's own retry loop takes it from here.
+      }
+      if (session !== 'off') state.authEnabled = true
+      state.auth = session === 'out' ? 'login' : 'in'
+      if (session !== 'out') socket.start()
+    },
+    async signOut(everywhere = false) {
+      await logout(everywhere).catch(() => undefined)
+      socket.stop()
+      state.loaded = false
+      state.auth = 'login'
+    },
     stop() {
       socket.stop()
       finishHistory()

@@ -407,7 +407,8 @@ def test_disabled_auth_preserves_api_and_legacy_token(config_path, monkeypatch):
     with TestClient(create_app(cfg)) as client:
         assert client.get("/api/health").status_code == 200
         assert client.get("/api/session").status_code == 404
-        assert client.post("/api/login").status_code == 404
+        # 405 when a built frontend is mounted at "/".
+        assert client.post("/api/login").status_code in (404, 405)
         with (
             pytest.raises(WebSocketDisconnect) as error,
             client.websocket_connect("/ws"),
@@ -416,3 +417,25 @@ def test_disabled_auth_preserves_api_and_legacy_token(config_path, monkeypatch):
         assert error.value.code == 1008
         with client.websocket_connect("/ws?token=legacy") as ws:
             assert ws.receive_json()["me"] == "alex"
+
+
+def test_trusted_proxies_default_to_loopback():
+    from starlette.requests import Request
+
+    from lounge.auth_http import client_ip
+
+    config = LoungeConfig.model_validate(
+        {
+            "server": {"data_dir": "/tmp/unused"},
+            "auth": {"enabled": True},
+            "members": [{"id": "a", "display_name": "A", "kind": "human"}],
+        }
+    )
+    request = Request(
+        {
+            "type": "http",
+            "client": ("127.0.0.1", 5000),
+            "headers": [(b"x-forwarded-for", b"8.8.4.4")],
+        }
+    )
+    assert client_ip(request, config) == "8.8.4.4"

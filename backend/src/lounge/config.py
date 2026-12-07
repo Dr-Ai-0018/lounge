@@ -43,7 +43,10 @@ class AuthConfig(_Strict):
     enabled: bool = False
     session_days: int = Field(30, ge=1)
     secure_cookie: bool = True
-    trusted_proxies: list[IPvAnyAddress] = Field(default_factory=list)
+    # Local reverse proxies; their X-Forwarded-For is believed (guide/auth.md).
+    trusted_proxies: list[IPvAnyAddress] = Field(
+        default_factory=lambda: ["127.0.0.1", "::1"]  # type: ignore[list-item]
+    )
 
 
 class RoomConfig(_Strict):

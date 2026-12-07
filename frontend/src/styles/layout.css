@@ -792,3 +792,15 @@ kbd {
     border-left: none;
   }
 }
+
+.login-wait {
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: var(--page);
+}
+
+.sign-out-all {
+  display: block;
+  margin: 8px auto 0;
+  color: var(--danger);
+}

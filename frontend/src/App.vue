@@ -7,6 +7,7 @@ import MemberProfile from './components/MemberProfile.vue'
 import RoomInfo from './components/RoomInfo.vue'
 import MessageList from './components/MessageList.vue'
 import Composer from './components/Composer.vue'
+import Login from './components/Login.vue'
 import { createRoomStore } from './stores/room'
 import type { ChatRow } from './stores/room'
 
@@ -36,6 +37,12 @@ function toggleInfo() {
   panel.value = panel.value?.kind === 'room' ? null : { kind: 'room' }
 }
 
+async function signOut(everywhere: boolean) {
+  if (everywhere && !window.confirm('所有设备（包括这台）都会退出登录，确定吗？')) return
+  panel.value = null
+  await room.signOut(everywhere)
+}
+
 async function onSent() {
   await nextTick()
   list.value?.goBottom()
@@ -46,7 +53,9 @@ onBeforeUnmount(room.stop)
 </script>
 
 <template>
-  <div class="lounge" :class="{ 'has-panel': panel }">
+  <Login v-if="room.state.auth === 'login'" @done="room.start" />
+  <div v-else-if="room.state.auth === 'checking'" class="login-wait" aria-busy="true" />
+  <div v-else class="lounge" :class="{ 'has-panel': panel }">
     <Sidebar :room="room" :open="drawer" :selected="selected" @select="selectMember" @close="drawer = false" />
     <main class="chat-pane">
       <Header :room="room" :info-open="panel?.kind === 'room'" @menu="drawer = true" @info="toggleInfo" />
@@ -69,7 +78,13 @@ onBeforeUnmount(room.stop)
     </main>
     <SidePanel :title="panelTitle" :open="panel !== null" @close="panel = null">
       <RoomInfo v-if="panel?.kind === 'room'" :room="room" />
-      <MemberProfile v-else-if="panel?.kind === 'member'" :key="panel.id" :room="room" :id="panel.id" />
+      <MemberProfile v-else-if="panel?.kind === 'member'" :key="panel.id" :room="room" :id="panel.id">
+        <div v-if="panel.id === room.state.me && room.state.authEnabled" class="profile-actions">
+          <button class="pill-button" @click="signOut(false)">退出登录</button>
+          <button class="text-button sign-out-all" @click="signOut(true)">让所有设备下线</button>
+          <p class="muted-note">手机丢了或在别人电脑上登过，就点"让所有设备下线"，之后每台设备都要重新输密码和验证码。</p>
+        </div>
+      </MemberProfile>
     </SidePanel>
   </div>
 </template>

@@ -8,7 +8,11 @@ interface SocketOptions {
   onState: (state: ConnectionState) => void
   onSent: (clientId: string) => void
   onError: (message: string) => void
+  /** The server closed with 4401: the session is missing or expired. No reconnect follows. */
+  onUnauthorized?: () => void
 }
+
+export const UNAUTHORIZED = 4401
 
 export function socketUrl(location: Location): string {
   const url = new URL('/ws', location.href)
@@ -73,6 +77,13 @@ export function createRoomSocket(options: SocketOptions) {
       if (current !== socket || stopped) return
       clearTimeout(handshake)
       ready = false
+      if (event.code === UNAUTHORIZED) {
+        stopped = true
+        socket = null
+        queue.length = 0
+        options.onUnauthorized?.()
+        return
+      }
       options.onState('disconnected')
       if (event.code === 1008) options.onError('连接被拒绝，请检查访问令牌和同源设置。')
       const delay = Math.min(500 * 2 ** attempt++, 10_000)
