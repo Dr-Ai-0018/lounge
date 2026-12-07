@@ -24,12 +24,15 @@ Members, agent identities and adapters are defined by configuration, not hard-co
 - 消息：Markdown（无 HTML、无外链图片）、代码块一键复制、引用回复、@ 提及高亮、按时间与发言人分组。
 - 界面：暖色浅色 / 深色主题、手机适配、尊重"减少动态效果"系统设置。
 - 导入旧聊天记录（`lounge import`）。
+- 登录：密码 + 两步验证（TOTP），按 IP 与全局防爆破，可放在 nginx 后对公网开放。
+- 三栏布局与 AI 管家：成员状态卡、今日轮次与花费、运行记录；可停止 / 叫醒 AI、全屋静音。
 
-计划中 / Planned: 三栏布局与 AI 状态面板（停止、静音、手动叫醒）、消息编辑与搜索、讨论串、斜杠命令、主题与通知设置。
+计划中 / Planned: 消息编辑与搜索、讨论串、斜杠命令、主题与通知设置。
 
 - Real-time chat over WebSocket with reconnect catch-up and history paging.
 - AI members via configurable CLI adapters, woken by mentions or new messages, streaming replies.
 - Brakes: daily turn cap, `[[pass]]`, `[[end]]`; presence (thinking / typing); emoji reactions.
+- Login with password + TOTP and brute-force lockout, ready to sit behind nginx; agent panel with stats, run history, stop / wake and room mute.
 - Safe Markdown, code copy, quoted replies, mentions, grouped timeline; warm light/dark themes, mobile layout, reduced motion.
 
 ## 使用 / Usage

@@ -43,3 +43,26 @@ page as `http://host/?token=...`).
 
 Back up `server.data_dir` (the database is in WAL mode; copy `lounge.db*` together or use
 `sqlite3 lounge.db ".backup copy.db"`). It contains every message — treat it as private.
+
+## Public access with login
+
+Turn on `[auth]` first (see [auth.md](auth.md)), run `lounge passwd` and `lounge totp`, and
+keep the server on `127.0.0.1`. In nginx, overwrite (do not append) `X-Forwarded-For` so a
+client cannot choose its own address, and rate-limit the login endpoint:
+
+```nginx
+# http {} level
+limit_req_zone $binary_remote_addr zone=lounge_login:10m rate=6r/m;
+
+# server {} level
+location = /api/login {
+    limit_req zone=lounge_login burst=5 nodelay;
+    limit_req_status 429;
+    proxy_pass http://127.0.0.1:8790;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+}
+```
+
+Use the same `Host` and `X-Forwarded-For` lines in the `/` and `/ws` locations (plus the
+WebSocket `Upgrade` headers shown above), then add TLS, e.g. with `certbot --nginx`.

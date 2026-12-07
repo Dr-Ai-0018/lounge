@@ -47,7 +47,7 @@ otherwise `403`.
 
 | method | path | body | answers |
 | --- | --- | --- | --- |
-| GET | `/api/session` | — | `200 {"me": "<member id>", "expires_at": "…"}` or `401` |
+| GET | `/api/session` | — | `200 {"me": "<member id>", "expires_at": "<UTC ISO 8601>"}` or `401` |
 | POST | `/api/login` | `{"password": "…", "code": "123456"}` | `204` + cookie; `401 {"error": "invalid"}` (never says which part was wrong); `429 {"error": "locked", "retry_after": <seconds>}` |
 | POST | `/api/logout` | — | `204`, ends this session and clears the cookie |
 | POST | `/api/logout-all` | — | `204`, ends every session (needs a valid session) |
@@ -58,6 +58,7 @@ otherwise `403`.
   logins within 15 minutes lock that IP for 15 minutes.
 - Room-wide: 20 failed logins within an hour lock all logins for 15 minutes, so spreading
   attempts over many IPs does not help.
+- The failure that triggers a lock still answers `401`; later attempts answer `429`.
 - While locked, even a correct password and code answer `429`. Failures and lockouts are
   logged with the IP, never with the submitted values.
 - nginx in front should rate-limit `/api/login` as well (see [deploy.md](deploy.md)).
