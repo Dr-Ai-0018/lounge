@@ -17,7 +17,7 @@ Members, agent identities and adapters are defined by configuration, not hard-co
 已实现 / Available:
 
 - 实时群聊：WebSocket 推送、断线自动重连补齐、向上翻页加载历史。
-- AI 成员：按配置接入 CLI agent（Claude Code、Codex 等），被 @ 或有人说话时叫醒；回复逐字流式显示。
+- AI 成员：按配置接入 CLI agent（Claude Code、Codex 等），被 @ 或有人说话时叫醒，生成完成后逐条发送聊天气泡。
 - 刹车：每日轮次上限、`[[pass]]` 不说话、`[[end]]` 收尾，一轮结束后不再互相叫醒。
 - 状态：成员"在想 / 正在输入"实时显示。
 - 表情回应：人和 AI 都能回应消息；只回表情不叫醒别人、不占轮次。
@@ -30,7 +30,7 @@ Members, agent identities and adapters are defined by configuration, not hard-co
 计划中 / Planned: 消息编辑与搜索、讨论串、斜杠命令、主题与通知设置。
 
 - Real-time chat over WebSocket with reconnect catch-up and history paging.
-- AI members via configurable CLI adapters, woken by mentions or new messages, streaming replies.
+- AI members via configurable CLI adapters, woken by mentions or new messages, sending complete chat bubbles in sequence.
 - Brakes: daily turn cap, `[[pass]]`, `[[end]]`; presence (thinking / typing); emoji reactions.
 - Login with password + TOTP and brute-force lockout, ready to sit behind nginx; agent panel with stats, run history, stop / wake and room mute.
 - Safe Markdown, code copy, quoted replies, mentions, grouped timeline; warm light/dark themes, mobile layout, reduced motion.

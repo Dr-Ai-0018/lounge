@@ -463,7 +463,8 @@ class Store:
         def op(db: sqlite3.Connection) -> int:
             row = db.execute(
                 "SELECT COUNT(*) FROM wake_runs WHERE day = ? AND trigger = 'agent'"
-                " AND (status IN ('ok', 'pass') OR (? AND status = 'running'))"
+                " AND (status IN ('ok', 'pass') OR message_id IS NOT NULL"
+                " OR (? AND status = 'running'))"
                 " AND counts_as_turn = 1",
                 (day, include_running),
             ).fetchone()
@@ -475,7 +476,8 @@ class Store:
         def op(db: sqlite3.Connection) -> dict[str, Any]:
             totals = db.execute(
                 "SELECT COUNT(*) AS runs_today,"
-                " COUNT(CASE WHEN trigger = 'agent' AND status IN ('ok', 'pass')"
+                " COUNT(CASE WHEN trigger = 'agent'"
+                " AND (status IN ('ok', 'pass') OR message_id IS NOT NULL)"
                 " AND counts_as_turn = 1 THEN 1 END) AS turns_today,"
                 " SUM(cost_usd) AS cost_today_usd"
                 " FROM wake_runs WHERE agent_id = ? AND day = ? AND status != 'running'",

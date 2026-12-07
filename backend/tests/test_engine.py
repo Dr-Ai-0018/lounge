@@ -8,6 +8,7 @@ from lounge.config import LoungeConfig
 from lounge.hub import Hub
 from lounge.store import Store
 from lounge.wake import engine as wake_module
+from lounge.wake.bubbles import split_bubbles
 from lounge.wake.engine import WakeEngine
 
 pytestmark = pytest.mark.anyio
@@ -224,20 +225,184 @@ async def test_nobody_wakes_themselves_and_mentions_narrow_targets(tmp_path):
     store.close()
 
 
-async def test_messages_arriving_mid_run_are_batched_into_the_next_run(tmp_path):
+@pytest.mark.parametrize(
+    ("decision", "expected"),
+    [("[[send]]", "zq-draft"), ("zq-rewritten", "zq-rewritten"), ("[[pass]]", None)],
+)
+async def test_recheck_uses_new_messages_and_draft_in_one_run(tmp_path, decision, expected):
     gate = asyncio.Event()
-    willow = Scripted(always("zq-own-reply [[end]]"), gate=gate)
-    config, store, chat, engine, rec = make(tmp_path, {"willow": willow})
-    await chat.post("alex", "one @willow")
-    await asyncio.sleep(0.05)
-    await chat.post("alex", "two @willow")
-    await chat.post("alex", "three @willow")
+    willow = Scripted(lambda prompt, n: ["zq-draft", decision, "[[pass]]"][n - 1], gate=gate)
+    _, store, chat, engine, _ = make(tmp_path, {"willow": willow})
+    await chat.post("alex", "zq-one @willow")
+    await asyncio.wait_for(willow.started.wait(), 1)
+    await chat.post("alex", "zq-two @willow")
+    await store.add_message("willow", "zq-own")
+    last = await chat.post("alex", "zq-three @willow")
     gate.set()
     await engine.idle()
-    assert len(willow.prompts) == 2
-    assert "one" in willow.prompts[0] and "two" not in willow.prompts[0]
-    assert "two" in willow.prompts[1] and "three" in willow.prompts[1]
-    assert "zq-own-reply" not in willow.prompts[1], "an agent is not shown its own messages"
+    initial, recheck = willow.prompts
+    assert "zq-one" in initial and "zq-two" not in initial
+    assert all(part in recheck for part in ["zq-two", "zq-three", "zq-draft"])
+    assert "zq-own" not in recheck and "zq-one" not in recheck
+    assert await store.get_cursor("willow") == last.id
+    (run,) = await store.recent_runs("willow", 10)
+    assert run["cost_usd"] == pytest.approx(0.02)
+    posted = await store.messages_after(last.id)
+    assert [m.body for m in posted] == ([] if expected is None else [expected])
+
+    await chat.post("alex", "zq-four @willow")
+    await engine.idle()
+    assert "zq-four" in willow.prompts[2] and "zq-three" not in willow.prompts[2]
+    store.close()
+
+
+async def test_messages_arriving_during_recheck_wait_for_the_next_run(tmp_path):
+    calls = asyncio.Queue()
+
+    class Gated:
+        async def run(self, prompt):
+            release = asyncio.Event()
+            calls.put_nowait((prompt, release))
+            await release.wait()
+            yield Final("[[send]]" if "Your unsent draft:" in prompt else "hello")
+
+    _, store, chat, engine, _ = make(tmp_path, {"willow": Gated()})
+    await chat.post("alex", "zq-initial @willow")
+    _, initial = await asyncio.wait_for(calls.get(), 1)
+    await chat.post("alex", "zq-before-recheck @willow")
+    initial.set()
+    prompt, recheck = await asyncio.wait_for(calls.get(), 1)
+    assert "zq-before-recheck" in prompt
+    await chat.post("alex", "zq-during-recheck @willow")
+    recheck.set()
+    prompt, following = await asyncio.wait_for(calls.get(), 1)
+    assert "zq-during-recheck" in prompt and "zq-before-recheck" not in prompt
+    assert "Your unsent draft:" not in prompt
+    following.set()
+    await asyncio.wait_for(engine.idle(), 1)
+    assert len(await store.recent_runs("willow", 10)) == 2
+    assert calls.empty()
+    store.close()
+
+
+@pytest.mark.parametrize("stop", [False, True])
+async def test_failed_or_stopped_recheck_keeps_reviewed_messages_read(tmp_path, stop):
+    started = asyncio.Queue()
+
+    class RecheckFails:
+        async def run(self, prompt):
+            release = asyncio.Event()
+            started.put_nowait(release)
+            await release.wait()
+            if "Your unsent draft:" in prompt:
+                raise AdapterError("recheck failed")
+            yield Final("draft")
+
+    _, store, chat, engine, _ = make(tmp_path, {"willow": RecheckFails()})
+    await chat.post("alex", "initial @willow")
+    initial = await asyncio.wait_for(started.get(), 1)
+    reviewed = await chat.post("alex", "reviewed @willow")
+    initial.set()
+    recheck = await asyncio.wait_for(started.get(), 1)
+    if stop:
+        await engine.stop("willow")
+    else:
+        recheck.set()
+    await asyncio.wait_for(engine.idle(), 1)
+    assert await store.get_cursor("willow") == reviewed.id
+    assert await store.messages_after(reviewed.id) == []
+    (run,) = await store.recent_runs("willow", 10)
+    assert run["status"] == ("stopped" if stop else "error")
+    store.close()
+
+
+def test_split_bubbles_preserves_code_keeps_ellipses_and_merges_overflow():
+    code = "```python\nprint('。')\n\n  indented\n```"
+    body = f"  第一条。 \n\n{code}\n等等。。。\n等等…\n5\n6\n7\n8。\n9\n10"
+    assert split_bubbles(body) == ["第一条", code, "等等。。。", "等等…", "5", "6", "7", "8\n9\n10"]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_bubbles_share_run_and_wake_union_after_last(tmp_path, wake_sleeps, streaming):
+    long = "长" * 50
+    reply = f"第一条 @rowan。\n短\n{long} @elm [[react:😂]]"
+
+    class Burst:
+        async def run(self, prompt):
+            if streaming:
+                yield Delta(reply)
+            yield Final(reply)
+
+    others = {aid: Scripted(always("[[react:💥]]")) for aid in ["rowan", "ash", "elm"]}
+    _, store, chat, engine, rec = make(
+        tmp_path, {**others, "willow": Burst()}, extra_agents=("ash", "elm")
+    )
+    first = await chat.post("ash", "start @willow")
+    delay, release = await asyncio.wait_for(wake_sleeps.get(), 1)
+    assert delay == 1
+    assert [m.body for m in await store.messages_after(first.id)] == ["第一条 @rowan"]
+    assert engine.hub.activity() == {"willow": "typing"}
+    assert all(not adapter.prompts for adapter in others.values())
+    release.set()
+    delay, release = await asyncio.wait_for(wake_sleeps.get(), 1)
+    assert delay == 6
+    assert engine.hub.activity() == {"willow": "typing"}
+    assert all(not adapter.prompts for adapter in others.values())
+    release.set()
+    await asyncio.wait_for(engine.idle(), 1)
+
+    assert rec.of("message.delta") == []
+    created = rec.of("message.created")[1:]
+    assert [event["message"]["body"] for event in created] == [
+        "第一条 @rowan",
+        "短",
+        f"{long} @elm",
+    ]
+    (run,) = await store.recent_runs("willow", 10)
+    assert {event["run_id"] for event in created} == {run["id"]}
+    assert run["message_id"] == created[-1]["message"]["id"]
+    assert await store.agent_turns_on(engine._today()) == 1
+    assert (await store.get_message(first.id)).reactions == {"😂": ["willow"]}
+    assert not others["ash"].prompts
+    assert all(len(others[aid].prompts) == 1 for aid in ["elm", "rowan"])
+    store.close()
+
+
+@pytest.mark.parametrize("action", ["finish", "stop", "quiet", "close"])
+async def test_end_only_applies_after_last_bubble(tmp_path, wake_sleeps, action):
+    willow = Scripted(always("first。\nlast [[end]]"))
+    rowan = Scripted(always("[[pass]]"))
+    _, store, chat, engine, _ = make(tmp_path, {"willow": willow, "rowan": rowan})
+    await chat.post("rowan", "start @willow")
+    delay, release = await asyncio.wait_for(wake_sleeps.get(), 1)
+    assert delay == pytest.approx(1.28)
+    assert await engine.round_open()
+    if action == "finish":
+        release.set()
+    elif action == "stop":
+        await engine.stop("willow")
+    elif action == "quiet":
+        await engine.set_quiet(True)
+        await engine.set_quiet(False)
+    else:
+        await asyncio.wait_for(engine.close(), 1)
+    await asyncio.wait_for(engine.idle(), 1)
+
+    assert rowan.prompts == []
+    assert engine.hub.activity() == {}
+    assert await store.agent_turns_on(engine._today()) == 1
+    assert (await store.agent_stats("willow", engine._today()))["turns_today"] == 1
+    messages = await store.messages_after(1)
+    assert messages[0].body == "first" and "end" not in messages[0].meta
+    (run,) = await store.recent_runs("willow", 10)
+    assert run["message_id"] == messages[-1].id
+    if action == "finish":
+        assert len(messages) == 2 and messages[-1].meta["end"] is True
+        assert not await engine.round_open()
+        assert run["status"] == "ok"
+    else:
+        assert len(messages) == 1 and await engine.round_open()
+        assert run["status"] == ("stopped" if action == "stop" else "interrupted")
     store.close()
 
 
@@ -252,7 +417,7 @@ async def test_end_marker_stops_in_flight_replies_from_waking_anyone(tmp_path):
     rowan_gate.set()
     await engine.idle()
     assert len(willow.prompts) == 1, "rowan's late reply must not wake willow again"
-    assert len(rowan.prompts) == 1
+    assert len(rowan.prompts) == 2 and "goodnight" in rowan.prompts[1]
     msgs = await bodies(store)
     assert ("willow", "goodnight") in msgs and ("rowan", "still talking") in msgs
     ended = [m for m in await store.messages_after(0) if m.meta.get("end")]
@@ -264,7 +429,7 @@ async def test_end_marker_stops_in_flight_replies_from_waking_anyone(tmp_path):
     await chat.post("alex", "morning!")
     await engine.idle()
     assert await engine.round_open()
-    assert len(willow.prompts) == 2 and len(rowan.prompts) == 2
+    assert len(willow.prompts) == 2 and len(rowan.prompts) == 3
     store.close()
 
 
@@ -308,16 +473,16 @@ async def test_timeout_kills_the_run(tmp_path):
     store.close()
 
 
-async def test_streaming_deltas_typing_and_run_id(tmp_path):
+async def test_streaming_sends_activity_and_one_committed_message(tmp_path):
     willow = Scripted(always("hello there friend"), chunks=3)
     config, store, chat, engine, rec = make(tmp_path, {"willow": willow})
     await chat.post("alex", "hi @willow")
     await engine.idle()
-    deltas = rec.of("message.delta")
-    assert len(deltas) >= 3
-    assert "".join(d["text"] for d in deltas) == "hello there friend"
-    created = [e for e in rec.of("message.created") if e["message"]["author"] == "willow"]
-    assert created[0]["run_id"] == deltas[0]["run_id"]
+    assert rec.of("message.delta") == []
+    (created,) = [e for e in rec.of("message.created") if e["message"]["author"] == "willow"]
+    (run,) = await store.recent_runs("willow", 10)
+    assert created["run_id"] == run["id"]
+    assert created["message"]["body"] == "hello there friend"
     typing = [e["members"] for e in rec.of("typing")]
     assert typing == [["willow"], []]
     store.close()
@@ -400,7 +565,7 @@ async def test_agent_reactions_resolve_ids_and_last_new_message(tmp_path):
     assert [m.reactions for m in messages] == [{"☕": ["willow"]}, {"😂": ["willow"]}, {}, {}]
     assert messages[-1].body == "yes"
     assert len(rec.of("reaction.updated")) == 2
-    assert "".join(e["text"] for e in rec.of("message.delta")).strip() == "yes"
+    assert rec.of("message.delta") == []
     assert "Allowed reactions: ❤️ 😂 👍 🥺 🌙 ☕" in willow.prompts[0]
     store.close()
 
@@ -467,7 +632,7 @@ async def test_activity_thinking_then_typing_then_idle(tmp_path):
         {},
     ]
     typing_event = next(e for e in rec.of("activity") if e["members"] == {"willow": "typing"})
-    assert rec.events.index(typing_event) < rec.events.index(rec.of("message.delta")[0])
+    assert rec.events.index(typing_event) < rec.events.index(rec.of("message.created")[-1])
     assert engine.hub.activity() == {}
     assert engine.hub.typing() == []
     store.close()
@@ -536,7 +701,7 @@ async def test_human_reaction_does_not_wake_agents_or_open_round(tmp_path):
     store.close()
 
 
-async def test_activity_clears_if_stream_fails_after_visible_delta(tmp_path):
+async def test_activity_clears_if_stream_fails_after_private_delta(tmp_path):
     class BrokenStream:
         async def run(self, prompt):
             yield Delta("partial")
@@ -550,7 +715,7 @@ async def test_activity_clears_if_stream_fails_after_visible_delta(tmp_path):
         {"willow": "typing"},
         {},
     ]
-    assert len(rec.of("message.delta")) == 1
+    assert rec.of("message.delta") == []
     assert len(rec.of("message.discarded")) == 1
     assert await bodies(store) == [("alex", "hi @willow")]
     assert engine.hub.typing() == []
@@ -608,7 +773,7 @@ async def test_stop_drops_draft_and_queued_wake_but_keeps_unseen_messages(tmp_pa
             "reason": "stopped",
         }
     ]
-    assert len(rec.of("message.delta")) == int(streaming)
+    assert rec.of("message.delta") == []
     assert len(await store.messages_after(0)) == 2
     assert await store.get_cursor("willow") == first.id
     assert engine.hub.activity() == {} and engine.hub.typing() == []
@@ -654,7 +819,7 @@ async def test_quiet_drops_queued_wakes_and_suppresses_in_flight_replies(
     if not unmute_before_reply:
         await engine.set_quiet(False)
         await engine.idle()
-    assert len(willow.prompts) == 1
+    assert len(willow.prompts) == 2 and "zq-muted" in willow.prompts[1]
     assert rowan.prompts == []
     assert (await bodies(store))[-2:] == [("alex", "zq-muted"), ("willow", "late reply @rowan")]
     assert [event["room"]["quiet"] for event in rec.of("room.updated")] == [True, False]

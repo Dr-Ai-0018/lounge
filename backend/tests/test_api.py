@@ -191,8 +191,7 @@ def test_agent_reply_end_to_end(tmp_path, monkeypatch):
                 break
         typing = [e["members"] for e in seen if e["type"] == "typing"]
         assert typing == [["willow"], []]
-        deltas = [e for e in seen if e["type"] == "message.delta"]
-        assert deltas and all(d["run_id"] == ev["run_id"] for d in deltas)
+        assert all(e["type"] != "message.delta" for e in seen)
         assert ev["message"]["body"] == "heard: hello agent"
         stats = recv_until(ws, "agent.stats")
         assert stats["member_id"] == "willow" and stats["stats"]["runs_today"] == 1
