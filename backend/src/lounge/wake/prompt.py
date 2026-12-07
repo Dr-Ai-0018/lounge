@@ -14,6 +14,7 @@ from ..config import LoungeConfig, MemberConfig
 from ..store import Message
 
 PASS_MARKER = "[[pass]]"
+SEND_MARKER = "[[send]]"
 END_MARKER = "[[end]]"
 REACT_PREFIX = "[[react:"
 MAX_MARKER_CHARS = 40
@@ -77,6 +78,17 @@ def build_prompt(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def build_recheck_prompt(config: LoungeConfig, messages: list[Message], draft: str) -> str:
+    """Like glancing at the chat before hitting send: someone may have just said it."""
+    incoming = "\n\n".join(format_message(config, message) for message in messages)
+    return (
+        f"[{config.room.name}] while you were typing, this came in:\n\n{incoming}\n\n"
+        f"What you were about to send:\n{draft}\n\n"
+        f"Still want to send it? Reply {SEND_MARKER} to send it as it is, {PASS_MARKER} to"
+        " drop it, or just write what you'd say now. Markers work as usual."
+    )
+
+
 def parse_reply(text: str) -> tuple[str, bool]:
     """Return (message body, ended). An empty body means the agent stayed silent."""
     text, _ = parse_reactions(text)
@@ -105,13 +117,13 @@ def parse_reactions(text: str) -> tuple[str, list[tuple[int | None, str]]]:
 
 
 class MarkerFilter:
-    """Strip control markers from a streamed reply before it is shown.
+    """Detect when a streamed reply starts producing chat text.
 
-    Text that might be the beginning of a marker (e.g. a trailing "[[pa") is held back until
-    the next chunk shows whether it is one, so a silent [[pass]] reply never flashes on screen.
+    Hold back partial control markers such as a trailing "[[pa" so a silent reply
+    does not switch the agent's activity to typing.
     """
 
-    MARKERS = (PASS_MARKER, END_MARKER)
+    MARKERS = (PASS_MARKER, SEND_MARKER, END_MARKER)
 
     def __init__(self) -> None:
         self._held = ""

@@ -76,15 +76,12 @@ class ChatService:
         reply_to: int | None = None,
         meta: dict[str, Any] | None = None,
         extra_event: dict[str, Any] | None = None,
+        *,
+        notify_listeners: bool = True,
     ) -> Message:
         if self.config.member(author) is None:
             raise ChatError(f"unknown author {author!r}")
-        body = body.strip()
-        if not body:
-            raise ChatError("message is empty")
-        limit = self.config.limits.max_message_chars
-        if len(body) > limit:
-            raise ChatError(f"message is longer than {limit} characters")
+        body = self.validate_body(body)
         meta = dict(meta or {})
         mentions = find_mentions(self.config, body, author)
         if mentions:
@@ -95,9 +92,22 @@ class ChatService:
             raise ChatError(str(exc)) from exc
         event = {"type": "message.created", "message": message.to_dict(), **(extra_event or {})}
         self.hub.broadcast(event)
+        if notify_listeners:
+            await self.notify_listeners(message)
+        return message
+
+    def validate_body(self, body: str) -> str:
+        body = body.strip()
+        if not body:
+            raise ChatError("message is empty")
+        limit = self.config.limits.max_message_chars
+        if len(body) > limit:
+            raise ChatError(f"message is longer than {limit} characters")
+        return body
+
+    async def notify_listeners(self, message: Message) -> None:
         for listener in self.listeners:
             try:
                 await listener.on_message(message)
             except Exception:  # noqa: BLE001 - a listener bug must not lose the message
                 log.exception("message listener failed for message %s", message.id)
-        return message
