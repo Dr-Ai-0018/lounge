@@ -10,7 +10,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any, Literal, Protocol
+
+from .auth import SESSION_CLOSE_CODE
 
 log = logging.getLogger(__name__)
 
@@ -42,11 +45,31 @@ class Client:
             log.warning("client of %s fell too far behind; dropping it", self.member_id)
             self.dead = True
 
-    async def pump(self, first: dict[str, Any], skip_created_upto: int = 0) -> None:
+    async def pump(
+        self,
+        first: dict[str, Any],
+        skip_created_upto: int = 0,
+        *,
+        can_send: Callable[[], Awaitable[bool]] | None = None,
+    ) -> None:
         """Send `first`, then drain the queue forever. Queued `message.created` events for
         messages already included in `first` (id <= skip_created_upto) are dropped."""
+
+        async def deliver(event: dict[str, Any]) -> bool:
+            if can_send is not None:
+                if not await can_send():
+                    if not self.dead:
+                        self.dead = True
+                        await self.socket.close(code=SESSION_CLOSE_CODE)
+                    return False
+                if self.dead:
+                    return False
+            await self.socket.send_json(event)
+            return True
+
         try:
-            await self.socket.send_json(first)
+            if not await deliver(first):
+                return
             while not self.dead:
                 event = await self._queue.get()
                 if (
@@ -54,7 +77,8 @@ class Client:
                     and event["message"]["id"] <= skip_created_upto
                 ):
                     continue
-                await self.socket.send_json(event)
+                if not await deliver(event):
+                    return
         except Exception:  # noqa: BLE001 - a dead socket must not break the room
             log.debug("client writer for %s stopped", self.member_id, exc_info=True)
             self.dead = True

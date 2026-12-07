@@ -12,6 +12,7 @@ import re
 import sqlite3
 import threading
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -63,7 +64,32 @@ CREATE TABLE IF NOT EXISTS room_state (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS auth_credentials (
+    id            INTEGER PRIMARY KEY CHECK (id = 1),
+    password_hash BLOB,
+    totp_secret   TEXT,
+    last_counter  INTEGER NOT NULL DEFAULT -1
+);
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    token_hash BLOB PRIMARY KEY,
+    expires_at REAL NOT NULL
+);
 """
+
+
+@dataclass(frozen=True)
+class Credentials:
+    password_hash: bytes
+    totp_secret: str
+
+
+def _credentials(db: sqlite3.Connection) -> Credentials | None:
+    row = db.execute(
+        "SELECT password_hash, totp_secret FROM auth_credentials WHERE id = 1"
+    ).fetchone()
+    if row and row[0] and row[1]:
+        return Credentials(row[0], row[1])
+    return None
 
 
 def utcnow() -> str:
@@ -191,6 +217,92 @@ class Store:
                 return fn(self._db)
 
         return await asyncio.to_thread(locked)
+
+    # -- authentication -------------------------------------------------------
+
+    @staticmethod
+    def check_credentials(data_dir: Path) -> bool:
+        path = data_dir / "lounge.db"
+        if not path.is_file():
+            return False
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            table = db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'auth_credentials'"
+            ).fetchone()
+            return table is not None and _credentials(db) is not None
+
+    async def credentials(self) -> Credentials | None:
+        return await self._run(_credentials)
+
+    async def set_password(self, password_hash: bytes) -> None:
+        def op(db: sqlite3.Connection) -> None:
+            db.execute(
+                "INSERT INTO auth_credentials (id, password_hash) VALUES (1, ?)"
+                " ON CONFLICT(id) DO UPDATE SET password_hash = excluded.password_hash",
+                (password_hash,),
+            )
+            db.execute("DELETE FROM auth_sessions")
+
+        await self._run(op)
+
+    async def set_totp(self, secret: str) -> None:
+        def op(db: sqlite3.Connection) -> None:
+            db.execute(
+                "INSERT INTO auth_credentials (id, totp_secret) VALUES (1, ?)"
+                " ON CONFLICT(id) DO UPDATE SET"
+                " last_counter = CASE WHEN totp_secret = excluded.totp_secret"
+                " THEN last_counter ELSE -1 END, totp_secret = excluded.totp_secret",
+                (secret,),
+            )
+            db.execute("DELETE FROM auth_sessions")
+
+        await self._run(op)
+
+    async def open_session(
+        self, credentials: Credentials, counter: int, digest: bytes, now: float, expires: float
+    ) -> bool:
+        def op(db: sqlite3.Connection) -> bool:
+            updated = db.execute(
+                "UPDATE auth_credentials SET last_counter = ? WHERE id = 1"
+                " AND last_counter < ? AND password_hash = ? AND totp_secret = ?",
+                (counter, counter, credentials.password_hash, credentials.totp_secret),
+            ).rowcount
+            if updated:
+                db.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (now,))
+                db.execute("INSERT INTO auth_sessions VALUES (?, ?)", (digest, expires))
+            return bool(updated)
+
+        return await self._run(op)
+
+    async def session_expiry(self, digest: bytes, now: float) -> float | None:
+        def op(db: sqlite3.Connection) -> float | None:
+            row = db.execute(
+                "SELECT expires_at FROM auth_sessions WHERE token_hash = ? AND expires_at > ?",
+                (digest, now),
+            ).fetchone()
+            return row[0] if row else None
+
+        return await self._run(op)
+
+    async def end_session(self, digest: bytes) -> None:
+        def op(db: sqlite3.Connection) -> None:
+            db.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (digest,))
+
+        await self._run(op)
+
+    async def end_all_sessions(self, digest: bytes, now: float) -> bool:
+        def op(db: sqlite3.Connection) -> bool:
+            db.execute("BEGIN IMMEDIATE")
+            valid = db.execute(
+                "SELECT 1 FROM auth_sessions WHERE token_hash = ? AND expires_at > ?",
+                (digest, now),
+            ).fetchone()
+            if valid is None:
+                return False
+            db.execute("DELETE FROM auth_sessions")
+            return True
+
+        return await self._run(op)
 
     # -- messages -------------------------------------------------------------
 

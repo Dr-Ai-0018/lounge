@@ -11,11 +11,12 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, status
 from fastapi.staticfiles import StaticFiles
 
+from .auth import COOKIE_NAME, SESSION_CLOSE_CODE, Auth, require_credentials, session_digest
+from .auth_http import mount_auth, origin_allowed
 from .chat import ChatError, ChatService
 from .config import LoungeConfig
 from .hub import HUMAN_TYPING_TTL, Client, Hub
@@ -27,17 +28,6 @@ log = logging.getLogger(__name__)
 TOKEN_ENV = "LOUNGE_TOKEN"
 # backend/src/lounge/api.py -> <checkout>/frontend/dist
 SOURCE_DIST = Path(__file__).resolve().parents[3] / "frontend" / "dist"
-
-
-def origin_allowed(origin: str | None, host: str | None) -> bool:
-    """Reject cross-site WebSocket hijacking: a browser page from another site must not be
-    able to talk to a lounge on localhost. Browsers always send Origin on WebSocket
-    handshakes; non-browser clients (tests, scripts) may omit it."""
-    if origin is None:
-        return True
-    if not host:
-        return False
-    return urlsplit(origin).netloc.lower() == host.lower()
 
 
 def token_ok(expected: str | None, given: str | None) -> bool:
@@ -56,27 +46,33 @@ def member_view(config: LoungeConfig) -> list[dict[str, Any]]:
 def create_app(config: LoungeConfig) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        store = Store(config.server.data_dir)
-        stale = await store.mark_stale_runs()
-        if stale:
-            log.warning("marked %d wake runs left over from a previous crash as interrupted", stale)
-        hub = Hub()
-        app.state.store = store
-        app.state.hub = hub
-        chat = ChatService(config, store, hub)
-        engine = WakeEngine(config, store, hub, chat)
-        await engine.load_room_state()
-        chat.listeners.append(engine)
-        app.state.chat = chat
-        app.state.engine = engine
-        try:
-            yield
-        finally:
-            await engine.close()
-            hub.close()
-            store.close()
+        with contextlib.closing(Store(config.server.data_dir)) as store:
+            if config.auth.enabled:
+                await require_credentials(store)
+                app.state.auth = Auth(store, config.auth.session_days)
+            stale = await store.mark_stale_runs()
+            if stale:
+                log.warning(
+                    "marked %d wake runs left over from a previous crash as interrupted", stale
+                )
+            hub = Hub()
+            app.state.store = store
+            app.state.hub = hub
+            chat = ChatService(config, store, hub)
+            engine = WakeEngine(config, store, hub, chat)
+            try:
+                await engine.load_room_state()
+                chat.listeners.append(engine)
+                app.state.chat = chat
+                app.state.engine = engine
+                yield
+            finally:
+                await engine.close()
+                hub.close()
 
     app = FastAPI(title="Lounge", lifespan=lifespan, docs_url=None, redoc_url=None)
+    if config.auth.enabled:
+        mount_auth(app, config)
 
     @app.get("/api/health")
     async def health() -> dict[str, bool]:
@@ -88,7 +84,20 @@ def create_app(config: LoungeConfig) -> FastAPI:
             log.warning("rejected websocket from origin %r", ws.headers.get("origin"))
             await ws.close(code=status.WS_1008_POLICY_VIOLATION)
             return
-        if not token_ok(os.environ.get(TOKEN_ENV), ws.query_params.get("token")):
+        can_send = None
+        if config.auth.enabled:
+            auth: Auth = app.state.auth
+            digest = session_digest(ws.cookies.get(COOKIE_NAME))
+
+            async def session_valid() -> bool:
+                return await auth.session_expiry(digest) is not None
+
+            can_send = session_valid
+            if not await session_valid():
+                await ws.accept()
+                await ws.close(code=SESSION_CLOSE_CODE)
+                return
+        elif not token_ok(os.environ.get(TOKEN_ENV), ws.query_params.get("token")):
             await ws.close(code=status.WS_1008_POLICY_VIOLATION)
             return
 
@@ -119,9 +128,18 @@ def create_app(config: LoungeConfig) -> FastAPI:
                 "messages": [m.to_dict() for m in shown],
                 "has_more": len(recent) > page,
             }
-            writer = asyncio.create_task(client.pump(snapshot, shown[-1].id if shown else 0))
+            writer = asyncio.create_task(
+                client.pump(snapshot, shown[-1].id if shown else 0, can_send=can_send)
+            )
             while not client.dead:
                 event = await ws.receive_json()
+                if can_send is not None and not await can_send():
+                    if not client.dead:
+                        client.dead = True
+                        await ws.close(code=SESSION_CLOSE_CODE)
+                    break
+                if can_send is not None and client.dead:
+                    break
                 await handle_client_event(client, event, me)
         except WebSocketDisconnect:
             pass

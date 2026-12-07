@@ -13,7 +13,15 @@ from pathlib import Path
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    IPvAnyAddress,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 MEMBER_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,31}$"
 CONFIG_ENV = "LOUNGE_CONFIG"
@@ -29,6 +37,13 @@ class ServerConfig(_Strict):
     data_dir: Path = Path("./data")
     # Built frontend to serve at "/". Unset: use frontend/dist from the source checkout if built.
     static_dir: Path | None = None
+
+
+class AuthConfig(_Strict):
+    enabled: bool = False
+    session_days: int = Field(30, ge=1)
+    secure_cookie: bool = True
+    trusted_proxies: list[IPvAnyAddress] = Field(default_factory=list)
 
 
 class RoomConfig(_Strict):
@@ -122,6 +137,7 @@ class MemberConfig(_Strict):
 
 class LoungeConfig(_Strict):
     server: ServerConfig = Field(default_factory=ServerConfig)
+    auth: AuthConfig = Field(default_factory=AuthConfig)
     room: RoomConfig = Field(default_factory=RoomConfig)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
     members: list[MemberConfig] = Field(min_length=1)
@@ -133,7 +149,6 @@ class LoungeConfig(_Strict):
         if dupes:
             raise ValueError(f"duplicate member ids: {', '.join(dupes)}")
         humans = [m for m in self.members if m.kind == "human"]
-        # v1 has no login: whoever reaches the (localhost-only) server is the one human.
         if len(humans) != 1:
             raise ValueError(f"v1 needs exactly one human member, found {len(humans)}")
         return self
