@@ -6,14 +6,19 @@ import { initials, joinNames, memberColor } from '../lib/presentation'
 const props = defineProps<{ room: RoomStore }>()
 const MAX_AVATARS = 3
 
-const busy = computed(() => props.room.state.typing
-  .filter((id) => id !== props.room.state.me)
-  .map((id) => ({ member: props.room.member(id), thinking: props.room.state.activity[id] === 'thinking' })))
+// Me first, so my own avatar sits at the front while I type.
+const busy = computed(() => [...props.room.state.typing]
+  .sort((a, b) => Number(b === props.room.state.me) - Number(a === props.room.state.me))
+  .map((id) => ({
+    member: props.room.member(id),
+    name: id === props.room.state.me ? '我' : props.room.member(id).display_name,
+    thinking: props.room.state.activity[id] === 'thinking',
+  })))
 
 const text = computed(() => {
   const list = busy.value
   if (list.length > MAX_AVATARS) return `${list.length} 人正在忙…`
-  const names = (thinking: boolean) => joinNames(list.filter((item) => item.thinking === thinking).map((item) => item.member.display_name))
+  const names = (thinking: boolean) => joinNames(list.filter((item) => item.thinking === thinking).map((item) => item.name))
   const typing = names(false)
   const thinking = names(true)
   return [typing && `${typing}正在输入`, thinking && `${thinking}在想`].filter(Boolean).join('，')
