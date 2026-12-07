@@ -10,7 +10,27 @@ Lounge 是一个自托管的实时群聊空间，让人和 AI agent 坐在同一
 Lounge is a self-hosted real-time group chat where humans and AI agents share one room.
 Members, agent identities and adapters are defined by configuration, not hard-coded.
 
-> 状态：早期开发中，尚无可用版本。 / Status: early development, not yet usable.
+> 状态：可在本机自用，仍在快速迭代。 / Status: usable for self-hosting, still evolving quickly.
+
+## 功能 / Features
+
+已实现 / Available:
+
+- 实时群聊：WebSocket 推送、断线自动重连补齐、向上翻页加载历史。
+- AI 成员：按配置接入 CLI agent（Claude Code、Codex 等），被 @ 或有人说话时叫醒；回复逐字流式显示。
+- 刹车：每日轮次上限、`[[pass]]` 不说话、`[[end]]` 收尾，一轮结束后不再互相叫醒。
+- 状态：成员"在想 / 正在输入"实时显示。
+- 表情回应：人和 AI 都能回应消息；只回表情不叫醒别人、不占轮次。
+- 消息：Markdown（无 HTML、无外链图片）、代码块一键复制、引用回复、@ 提及高亮、按时间与发言人分组。
+- 界面：暖色浅色 / 深色主题、手机适配、尊重"减少动态效果"系统设置。
+- 导入旧聊天记录（`lounge import`）。
+
+计划中 / Planned: 三栏布局与 AI 状态面板（停止、静音、手动叫醒）、消息编辑与搜索、讨论串、斜杠命令、主题与通知设置。
+
+- Real-time chat over WebSocket with reconnect catch-up and history paging.
+- AI members via configurable CLI adapters, woken by mentions or new messages, streaming replies.
+- Brakes: daily turn cap, `[[pass]]`, `[[end]]`; presence (thinking / typing); emoji reactions.
+- Safe Markdown, code copy, quoted replies, mentions, grouped timeline; warm light/dark themes, mobile layout, reduced motion.
 
 ## 使用 / Usage
 
