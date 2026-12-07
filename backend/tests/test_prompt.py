@@ -1,6 +1,28 @@
 import pytest
 
-from lounge.wake.prompt import MarkerFilter, parse_reactions, parse_reply
+from lounge.config import LoungeConfig
+from lounge.wake.prompt import MarkerFilter, build_prompt, parse_reactions, parse_reply
+
+
+def test_prompt_uses_names_in_chat_and_reserves_mentions_for_direct_attention():
+    config = LoungeConfig.model_validate(
+        {
+            "members": [
+                {"id": "alex", "display_name": "Alex", "kind": "human"},
+                {
+                    "id": "willow",
+                    "display_name": "Willow",
+                    "kind": "agent",
+                    "adapter": {"type": "command", "argv": ["true"]},
+                },
+            ],
+        }
+    )
+    prompt = build_prompt(config, config.agents[0], [], None, None)
+    assert "use names, nicknames, or family terms" in prompt
+    assert "Use @name only when you need someone in particular to answer" in prompt
+    assert "or have something just for them" in prompt
+    assert "If you @mention one agent, only that agent wakes up." in prompt
 
 
 @pytest.mark.parametrize(

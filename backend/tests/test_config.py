@@ -66,6 +66,18 @@ def test_invalid_toml(tmp_path):
         load_config(write(tmp_path, "[[members]\n"))
 
 
+@pytest.mark.parametrize("value", ["[-1, 2]", "[3, 2]", "[1]", "[0, inf]", "[nan, 2]", "[true, 2]"])
+def test_invalid_wake_delay_points_at_the_field(tmp_path, value):
+    with pytest.raises(ConfigError, match=r"limits.wake_delay_seconds"):
+        load_config(write(tmp_path, f"[limits]\nwake_delay_seconds = {value}\n" + HUMAN))
+
+
+@pytest.mark.parametrize(("value", "expected"), [("[0, 0]", (0, 0)), ("[0.5, 2]", (0.5, 2))])
+def test_wake_delay_accepts_zero_and_fractional_seconds(tmp_path, value, expected):
+    config = load_config(write(tmp_path, f"[limits]\nwake_delay_seconds = {value}\n" + HUMAN))
+    assert config.limits.wake_delay_seconds == expected
+
+
 def test_room_defaults_and_custom_values(tmp_path):
     defaults = load_config(write(tmp_path, HUMAN)).room
     assert defaults.name == "Lounge"

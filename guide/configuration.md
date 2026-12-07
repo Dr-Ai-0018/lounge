@@ -36,6 +36,7 @@ An invalid config refuses to start and names the offending field.
 | `timezone` | `UTC` | IANA name; when the daily counter resets |
 | `history_page_size` | `50` | messages per history page |
 | `max_message_chars` | `20000` | longer messages are rejected |
+| `wake_delay_seconds` | `[2, 20]` | `[min, max]` in seconds, with `0 ≤ min ≤ max`. Each automatic wake picks its delay independently. `[0, 0]` disables the delay. Manual wakes skip it |
 
 ## `[[members]]`
 

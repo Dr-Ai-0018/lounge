@@ -67,11 +67,23 @@ class RoomConfig(_Strict):
         return value
 
 
+_WakeDelaySeconds = Annotated[float, Field(ge=0, allow_inf_nan=False, strict=True)]
+
+
 class LimitsConfig(_Strict):
     agent_turns_per_day: int = Field(20, ge=0)
     timezone: str = "UTC"
     history_page_size: int = Field(50, ge=1, le=500)
     max_message_chars: int = Field(20000, ge=1)
+    wake_delay_seconds: tuple[_WakeDelaySeconds, _WakeDelaySeconds] = (2, 20)
+
+    @field_validator("wake_delay_seconds")
+    @classmethod
+    def _ordered_wake_delay(cls, value: tuple[float, float]) -> tuple[float, float]:
+        minimum, maximum = value
+        if minimum > maximum:
+            raise ValueError("minimum wake delay must be at most the maximum")
+        return value
 
     @field_validator("timezone")
     @classmethod

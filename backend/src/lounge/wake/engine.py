@@ -5,8 +5,9 @@ Rules (see guide/agents.md for the user-facing version):
 - A human message opens a round and wakes every agent, or only the agents it @mentions.
 - An agent message wakes the other agents (or the ones it @mentions) while the round is
   open, counted against the daily agent-to-agent turn limit. Nobody wakes themselves.
-- A reply ending with [[end]] closes the round: queued agent-triggered wake-ups are dropped
-  and replies still in flight are posted but wake nobody, until a human speaks again.
+- Automatic wake-ups wait independently before collecting messages and running.
+- A reply ending with [[end]] closes the round: queued agent-triggered and waiting automatic
+  wake-ups are dropped. Replies still in flight are posted but wake nobody while it is closed.
 - Each agent runs at most once at a time. Messages that arrive meanwhile are delivered
   together on its next run.
 - A failed run is recorded and not retried; its messages stay unread and ride along with
@@ -17,7 +18,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from asyncio import sleep
+from dataclasses import dataclass
 from datetime import datetime
+from random import uniform
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -37,6 +41,12 @@ AGENT = "agent"
 MANUAL = "manual"
 
 
+@dataclass
+class _PendingWake:
+    trigger: str
+    delay: asyncio.Task[None] | None = None
+
+
 class WakeEngine:
     def __init__(
         self,
@@ -53,7 +63,7 @@ class WakeEngine:
         self.adapters = adapters or {
             a.id: build_adapter(a.adapter) for a in config.agents if a.adapter is not None
         }
-        self._pending: dict[str, str] = {}
+        self._pending: dict[str, _PendingWake] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._streams: dict[str, asyncio.Task[tuple[str, Final]]] = {}
         self._schedule_lock = asyncio.Lock()
@@ -77,7 +87,8 @@ class WakeEngine:
             await self.store.set_state(QUIET_KEY, "1" if quiet else "0")
             self._quiet = quiet
             if quiet:
-                self._pending.clear()
+                for agent_id in list(self._pending):
+                    self._drop_pending(agent_id)
                 for agent_id in self._quiet_replies:
                     self._quiet_replies[agent_id] = True
             self.hub.broadcast({"type": "room.updated", "room": self.room_view()})
@@ -96,7 +107,7 @@ class WakeEngine:
 
     async def stop(self, agent_id: str) -> None:
         async with self._schedule_lock:
-            self._pending.pop(agent_id, None)
+            self._drop_pending(agent_id)
             self._cancel_stream(agent_id, "stopped")
 
     async def on_message(self, message: Message) -> None:
@@ -117,9 +128,11 @@ class WakeEngine:
                 return
             if message.meta.get("end"):
                 await self.store.set_state(ROUND_KEY, "0")
-                for agent_id, trigger in list(self._pending.items()):
-                    if trigger == AGENT:
-                        del self._pending[agent_id]
+                for agent_id, pending in list(self._pending.items()):
+                    if pending.trigger == AGENT or (
+                        pending.trigger == HUMAN and pending.delay is not None
+                    ):
+                        self._drop_pending(agent_id)
                 return
             if await self.round_open():
                 for agent_id in self._targets(message, exclude=author.id):
@@ -136,7 +149,8 @@ class WakeEngine:
     async def close(self) -> None:
         async with self._schedule_lock:
             self._closing = True
-            self._pending.clear()
+            for agent_id in list(self._pending):
+                self._drop_pending(agent_id)
             for agent_id in self._streams:
                 self._cancel_stream(agent_id, "interrupted")
         await self.idle()
@@ -151,9 +165,16 @@ class WakeEngine:
     def _schedule(self, agent_id: str, trigger: str) -> None:
         if self._closing or agent_id not in self.adapters:
             return
-        # Manual wakes also run without unread messages, so retain them when coalescing.
-        if trigger == MANUAL or self._pending.get(agent_id, AGENT) == AGENT:
-            self._pending[agent_id] = trigger
+        pending = self._pending.get(agent_id)
+        if pending is None:
+            self._pending[agent_id] = _PendingWake(trigger)
+        elif trigger == MANUAL:
+            pending.trigger = MANUAL
+            if pending.delay is not None:
+                pending.delay.cancel()
+        elif pending.trigger == AGENT:
+            # Give human triggers priority over budget-limited agent triggers.
+            pending.trigger = trigger
         if agent_id not in self._tasks:
             self._tasks[agent_id] = asyncio.create_task(
                 self._drain(agent_id), name=f"wake:{agent_id}"
@@ -163,13 +184,18 @@ class WakeEngine:
         agent = self.config.member(agent_id)
         assert agent is not None
         try:
-            while agent_id in self._pending:
+            while (pending := self._pending.get(agent_id)) is not None:
                 try:
-                    await self._wake(agent)
+                    await self._wake(agent, pending)
                 except Exception:  # noqa: BLE001 - keep the engine alive for the next message
                     log.exception("wake-up of %s crashed", agent_id)
         finally:
             self._tasks.pop(agent_id)
+
+    def _drop_pending(self, agent_id: str) -> None:
+        pending = self._pending.pop(agent_id, None)
+        if pending is not None and pending.delay is not None:
+            pending.delay.cancel()
 
     def _cancel_stream(self, agent_id: str, status: str) -> None:
         stream = self._streams.get(agent_id)
@@ -203,12 +229,22 @@ class WakeEngine:
             messages = [m for m in recent if m.author != agent_id]
         return messages, upto
 
-    async def _wake(self, agent: MemberConfig) -> None:
+    async def _wake(self, agent: MemberConfig, pending: _PendingWake) -> None:
+        minimum, maximum = self.config.limits.wake_delay_seconds
+        if pending.trigger != MANUAL and maximum > 0:
+            pending.delay = asyncio.create_task(sleep(uniform(minimum, maximum)))
+            # Stopping the timer must leave the drain alive for a manual or later wake.
+            await asyncio.gather(pending.delay, return_exceptions=True)
+
         turns_left: int | None = None
         async with self._schedule_lock:
-            queued = self._pending.pop(agent.id, None)
-            if queued is None:
+            # A cancelled batch may already have been replaced by a new one.
+            if self._pending.get(agent.id) is not pending:
                 return
+            del self._pending[agent.id]
+            if pending.delay is not None and not pending.delay.cancelled():
+                pending.delay.result()
+            queued = pending.trigger
             messages, upto = await self._batch(agent.id, manual=queued == MANUAL)
             if not messages and queued != MANUAL:
                 return

@@ -7,6 +7,7 @@ from lounge.chat import ChatService
 from lounge.config import LoungeConfig
 from lounge.hub import Hub
 from lounge.store import Store
+from lounge.wake import engine as wake_module
 from lounge.wake.engine import WakeEngine
 
 pytestmark = pytest.mark.anyio
@@ -52,7 +53,7 @@ class Scripted:
         yield Final(text, cost_usd=0.01)
 
 
-def make(tmp_path, adapters, turns=20, extra_agents=()):
+def make(tmp_path, adapters, turns=20, extra_agents=(), wake_delay=(0, 0)):
     members = [{"id": "alex", "display_name": "Alex", "kind": "human"}]
     for aid in ["willow", "rowan", *extra_agents]:
         members.append(
@@ -63,10 +64,13 @@ def make(tmp_path, adapters, turns=20, extra_agents=()):
                 "adapter": {"type": "command", "argv": ["true"], "timeout_seconds": 5},
             }
         )
+    limits = {"agent_turns_per_day": turns}
+    if wake_delay is not None:
+        limits["wake_delay_seconds"] = wake_delay
     config = LoungeConfig.model_validate(
         {
             "server": {"data_dir": str(tmp_path / "d")},
-            "limits": {"agent_turns_per_day": turns},
+            "limits": limits,
             "members": members,
         }
     )
@@ -85,6 +89,114 @@ async def bodies(store):
 
 def always(text):
     return lambda prompt, n: text
+
+
+@pytest.fixture
+def wake_sleeps(monkeypatch):
+    sleeps = asyncio.Queue()
+
+    async def sleep(seconds):
+        release = asyncio.Event()
+        sleeps.put_nowait((seconds, release))
+        await release.wait()
+
+    monkeypatch.setattr(wake_module, "sleep", sleep)
+    return sleeps
+
+
+@pytest.mark.parametrize("author", ["alex", "rowan"])
+async def test_default_wake_delay_batches_messages_without_showing_activity(
+    tmp_path, monkeypatch, wake_sleeps, author
+):
+    def choose_delay(minimum, maximum):
+        assert (minimum, maximum) == (2, 20)
+        return 8.5
+
+    monkeypatch.setattr(wake_module, "uniform", choose_delay)
+    willow = Scripted(always("[[pass]]"))
+    _, store, chat, engine, rec = make(tmp_path, {"willow": willow}, wake_delay=None)
+
+    await chat.post(author, "first message @willow")
+    delay, release = await asyncio.wait_for(wake_sleeps.get(), 1)
+    assert delay == 8.5
+    assert willow.prompts == []
+    assert rec.of("activity") == rec.of("typing") == []
+    assert (await engine.stats_snapshot())["agents"]["willow"]["runs_today"] == 0
+
+    await chat.post("alex", "second message @willow")
+    release.set()
+    await asyncio.wait_for(engine.idle(), 1)
+    (prompt,) = willow.prompts
+    assert "first message" in prompt and "second message" in prompt
+    assert wake_sleeps.empty()
+    assert (await store.recent_runs("willow", 10))[0]["trigger"] == "human"
+    store.close()
+
+
+async def test_later_automatic_wake_sees_the_earlier_reply(tmp_path, monkeypatch, wake_sleeps):
+    draws = iter([3, 18])
+    monkeypatch.setattr(wake_module, "uniform", lambda minimum, maximum: next(draws, 0))
+    willow = Scripted(always("Already answered @rowan"))
+    rowan = Scripted(always("[[pass]]"))
+    _, store, chat, engine, _ = make(tmp_path, {"willow": willow, "rowan": rowan}, wake_delay=None)
+
+    await chat.post("alex", "anyone here?")
+    early_delay, early = await asyncio.wait_for(wake_sleeps.get(), 1)
+    late_delay, late = await asyncio.wait_for(wake_sleeps.get(), 1)
+    assert (early_delay, late_delay) == (3, 18)
+    early.set()
+    await asyncio.wait_for(engine._tasks["willow"], 1)
+    assert rowan.prompts == []
+
+    late.set()
+    await asyncio.wait_for(engine.idle(), 1)
+    (prompt,) = rowan.prompts
+    assert "anyone here?" in prompt and "Already answered @rowan" in prompt
+    store.close()
+
+
+@pytest.mark.parametrize("already_waiting", [False, True])
+async def test_manual_wake_bypasses_delay(tmp_path, wake_sleeps, already_waiting):
+    willow = Scripted(always("[[pass]]"))
+    _, store, chat, engine, _ = make(tmp_path, {"willow": willow}, wake_delay=None)
+    if already_waiting:
+        await chat.post("alex", "waiting @willow")
+        await asyncio.wait_for(wake_sleeps.get(), 1)
+
+    await engine.wake("willow")
+    await asyncio.wait_for(engine.idle(), 1)
+    assert len(willow.prompts) == 1
+    assert wake_sleeps.empty()
+    store.close()
+
+
+@pytest.mark.parametrize(
+    ("action", "author"),
+    [("stop", "alex"), ("quiet", "alex"), ("end", "alex"), ("end", "rowan"), ("close", "alex")],
+)
+async def test_waiting_automatic_wake_can_be_cancelled(tmp_path, wake_sleeps, action, author):
+    willow = Scripted(always("[[pass]]"))
+    _, store, chat, engine, rec = make(tmp_path, {"willow": willow}, wake_delay=None)
+    await chat.post(author, "waiting @willow")
+    await asyncio.wait_for(wake_sleeps.get(), 1)
+
+    if action == "stop":
+        await engine.stop("willow")
+    elif action == "quiet":
+        await engine.set_quiet(True)
+        await engine.set_quiet(False)
+    elif action == "end":
+        await chat.post("rowan", "goodnight", meta={"end": True})
+        assert not await engine.round_open()
+    else:
+        await asyncio.wait_for(engine.close(), 1)
+
+    await asyncio.wait_for(engine.idle(), 1)
+    assert willow.prompts == []
+    assert rec.of("activity") == rec.of("typing") == []
+    assert await store.recent_runs("willow", 10) == []
+    assert await store.get_cursor("willow") is None
+    store.close()
 
 
 async def test_human_message_wakes_all_agents_and_they_chat_until_the_cap(tmp_path):

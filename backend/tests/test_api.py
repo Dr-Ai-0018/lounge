@@ -10,7 +10,11 @@ def make_config(tmp_path, page=3):
     return LoungeConfig.model_validate(
         {
             "server": {"data_dir": str(tmp_path / "data")},
-            "limits": {"history_page_size": page, "max_message_chars": 50},
+            "limits": {
+                "history_page_size": page,
+                "max_message_chars": 50,
+                "wake_delay_seconds": [0, 0],
+            },
             "members": [
                 {"id": "alex", "display_name": "Alex", "kind": "human"},
                 {
