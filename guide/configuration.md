@@ -46,6 +46,7 @@ An invalid config refuses to start and names the offending field.
 | `display_name` | yes | shown in the UI; `@display name` also mentions |
 | `kind` | yes | `human` or `agent`. This version needs exactly one human |
 | `color` | no | `#rrggbb` |
+| `nicknames` | no | what others usually call this member, e.g. `["big sis"]`; shown to woken agents |
 | `persona_file` | agents only | extra instructions given to the agent when it is woken |
 | `adapter` | agents only | how to wake the agent, see below |
 

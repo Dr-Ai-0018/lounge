@@ -138,6 +138,10 @@ class MemberConfig(_Strict):
     display_name: str = Field(min_length=1, max_length=64)
     kind: Literal["human", "agent"]
     color: str | None = Field(None, pattern=r"^#[0-9a-fA-F]{6}$")
+    # What others in the room usually call this member, shown to agents when they wake.
+    nicknames: list[Annotated[str, Field(min_length=1, max_length=32)]] = Field(
+        default_factory=list, max_length=12
+    )
     persona_file: Path | None = None
     adapter: AdapterConfig | None = None
 

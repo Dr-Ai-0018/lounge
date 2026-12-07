@@ -1,28 +1,48 @@
 import pytest
 
 from lounge.config import LoungeConfig
+from lounge.store import Message
 from lounge.wake.prompt import MarkerFilter, build_prompt, parse_reactions, parse_reply
 
 
-def test_prompt_uses_names_in_chat_and_reserves_mentions_for_direct_attention():
+def test_prompt_speaks_to_the_agent_as_itself_and_keeps_mentions_rare():
     config = LoungeConfig.model_validate(
         {
+            "limits": {"timezone": "Asia/Shanghai"},
             "members": [
-                {"id": "alex", "display_name": "Alex", "kind": "human"},
+                {"id": "alex", "display_name": "Alex", "kind": "human", "nicknames": ["Al"]},
                 {
                     "id": "willow",
                     "display_name": "Willow",
+                    "kind": "agent",
+                    "nicknames": ["Wil"],
+                    "adapter": {"type": "command", "argv": ["true"]},
+                },
+                {
+                    "id": "rowan",
+                    "display_name": "Rowan",
                     "kind": "agent",
                     "adapter": {"type": "command", "argv": ["true"]},
                 },
             ],
         }
     )
-    prompt = build_prompt(config, config.agents[0], [], None, None)
-    assert "use names, nicknames, or family terms" in prompt
-    assert "Use @name only when you need someone in particular to answer" in prompt
-    assert "or have something just for them" in prompt
-    assert "If you @mention one agent, only that agent wakes up." in prompt
+    message = Message(
+        id=7,
+        author="alex",
+        body="hi",
+        reply_to=None,
+        created_at="2026-12-07T14:46:07.597+00:00",
+        meta={},
+    )
+    prompt = build_prompt(config, config.agents[0], [message], None, None)
+    assert "Alex (usually called Al); Rowan." in prompt
+    assert "This is not a role. You are Willow" in prompt
+    assert "People here call you Wil." in prompt
+    assert "Most messages need no @." in prompt
+    assert "e.g. @Rowan; then only Rowan is woken" in prompt
+    assert "@alex" not in prompt and "@willow" not in prompt
+    assert "[#7 2026-12-07 22:46 Alex]" in prompt
 
 
 @pytest.mark.parametrize(
