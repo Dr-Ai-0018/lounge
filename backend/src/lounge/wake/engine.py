@@ -6,8 +6,9 @@ Rules (see guide/agents.md for the user-facing version):
 - A complete agent reply wakes the other agents (or the ones it @mentions) while the round
   is open, counted against the daily agent-to-agent turn limit. Nobody wakes themselves.
 - Automatic wake-ups wait independently before collecting messages and running.
-- A reply ending with [[end]] closes the round: queued agent-triggered and waiting automatic
-  wake-ups are dropped. Replies still in flight are posted but wake nobody while it is closed.
+- A reply ending with [[end]] closes the round: queued agent-triggered wake-ups are dropped;
+  wake-ups for a human message still run. Replies still in flight are posted but wake
+  nobody while it is closed.
 - Each agent runs at most once at a time and gets one chance to recheck new messages
   before publishing its reply.
 - A failed run is recorded and not retried.
@@ -170,10 +171,10 @@ class WakeEngine:
                 return
             if message.meta.get("end"):
                 await self.store.set_state(ROUND_KEY, "0")
+                # A human spoke to everyone; one agent saying goodnight must not take the
+                # others' chance to answer. Only agent-to-agent chatter is cut off.
                 for agent_id, pending in list(self._pending.items()):
-                    if pending.trigger == AGENT or (
-                        pending.trigger == HUMAN and pending.delay is not None
-                    ):
+                    if pending.trigger == AGENT:
                         self._drop_pending(agent_id)
                 return
             if await self.round_open():

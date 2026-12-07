@@ -156,6 +156,31 @@ async def test_later_automatic_wake_sees_the_earlier_reply(tmp_path, monkeypatch
     store.close()
 
 
+async def test_goodnight_does_not_cancel_a_waiting_reply_to_a_human(
+    tmp_path, monkeypatch, wake_sleeps
+):
+    draws = iter([3, 18])
+    monkeypatch.setattr(wake_module, "uniform", lambda minimum, maximum: next(draws, 0))
+    willow = Scripted(always("night [[end]]"))
+    rowan = Scripted(always("night too"))
+    _, store, chat, engine, _ = make(tmp_path, {"willow": willow, "rowan": rowan}, wake_delay=None)
+
+    await chat.post("alex", "go to bed you two")
+    _, early = await asyncio.wait_for(wake_sleeps.get(), 1)
+    _, late = await asyncio.wait_for(wake_sleeps.get(), 1)
+    early.set()
+    await asyncio.wait_for(engine._tasks["willow"], 1)
+    assert not await engine.round_open()
+
+    late.set()
+    await asyncio.wait_for(engine.idle(), 1)
+    (prompt,) = rowan.prompts
+    assert "go to bed you two" in prompt and "night" in prompt
+    assert (await store.messages_after(0))[-1].body == "night too"
+    assert len(willow.prompts) == 1
+    store.close()
+
+
 @pytest.mark.parametrize("already_waiting", [False, True])
 async def test_manual_wake_bypasses_delay(tmp_path, wake_sleeps, already_waiting):
     willow = Scripted(always("[[pass]]"))
@@ -173,7 +198,7 @@ async def test_manual_wake_bypasses_delay(tmp_path, wake_sleeps, already_waiting
 
 @pytest.mark.parametrize(
     ("action", "author"),
-    [("stop", "alex"), ("quiet", "alex"), ("end", "alex"), ("end", "rowan"), ("close", "alex")],
+    [("stop", "alex"), ("quiet", "alex"), ("end", "rowan"), ("close", "alex")],
 )
 async def test_waiting_automatic_wake_can_be_cancelled(tmp_path, wake_sleeps, action, author):
     willow = Scripted(always("[[pass]]"))
