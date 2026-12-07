@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import type { RoomStore } from '../stores/room'
 import type { Member } from '../lib/protocol'
-import { initials, memberColor, presence } from '../lib/presentation'
+import { initials, memberColor, money, presence } from '../lib/presentation'
 import { useOverlay } from '../lib/overlay'
 
 const props = defineProps<{ room: RoomStore, open: boolean, selected: string | null }>()
@@ -16,6 +16,28 @@ const busy = computed(() => agents.value.some((member) => props.room.state.activ
 
 function status(member: Member) {
   return presence(props.room.state, member)
+}
+
+const quiet = computed(() => props.room.state.room?.quiet === true)
+const budget = computed(() => {
+  const limits = props.room.state.limits
+  if (!limits) return null
+  const left = Math.max(0, limits.turns_per_day - limits.turns_used_today)
+  const ratio = limits.turns_per_day ? Math.min(1, limits.turns_used_today / limits.turns_per_day) : 1
+  return { ...limits, left, ratio }
+})
+
+function detail(member: Member): string {
+  const label = status(member).label
+  const stats = props.room.state.agents[member.id]
+  if (!stats || status(member).tone !== 'idle') return label
+  const parts = [`今天 ${stats.runs_today} 次`]
+  if (stats.cost_today_usd) parts.push(money(stats.cost_today_usd))
+  return `${label} · ${parts.join(' · ')}`
+}
+
+function running(member: Member): boolean {
+  return Boolean(props.room.state.activity[member.id])
 }
 
 useOverlay(() => props.open, el, () => emit('close'))
@@ -33,12 +55,23 @@ useOverlay(() => props.open, el, () => emit('close'))
       <button class="icon-button side-close" aria-label="收起成员栏" @click="emit('close')">✕</button>
     </div>
 
+    <div v-if="budget" class="budget" :class="{ low: budget.left <= Math.max(1, budget.turns_per_day * 0.15) }"
+      :title="'AI 之间互相叫醒的次数，每天重置；你说话和手动叫醒不算'">
+      <div class="budget-text">
+        <span>今日轮次</span>
+        <strong>还剩 {{ budget.left }}<small> / {{ budget.turns_per_day }}</small></strong>
+      </div>
+      <div class="budget-bar" role="progressbar" aria-label="今日已用轮次" :aria-valuenow="budget.turns_used_today" aria-valuemin="0" :aria-valuemax="budget.turns_per_day">
+        <span :style="{ width: `${budget.ratio * 100}%` }" />
+      </div>
+    </div>
+
     <div class="side-scroll">
       <template v-for="group in [{ title: 'AI 伙伴', list: agents }, { title: '家人', list: humans }]" :key="group.title">
         <section v-if="group.list.length" class="side-section">
           <h2>{{ group.title }}</h2>
           <ul>
-            <li v-for="member in group.list" :key="member.id">
+            <li v-for="member in group.list" :key="member.id" class="member-item">
               <button
                 class="member-row"
                 :class="{ active: selected === member.id, [status(member).tone]: true }"
@@ -52,13 +85,31 @@ useOverlay(() => props.open, el, () => emit('close'))
                 </span>
                 <span class="member-row-text">
                   <strong>{{ member.display_name }}</strong>
-                  <small>{{ status(member).label }}</small>
+                  <small>{{ member.kind === 'agent' ? detail(member) : status(member).label }}</small>
                 </span>
               </button>
+              <template v-if="member.kind === 'agent' && room.state.loaded">
+                <button v-if="running(member)" class="row-action stop" :aria-label="`让${member.display_name}停下`" :title="`让${member.display_name}停下`" @click="room.stopAgent(member.id)">
+                  <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><rect x="5.5" y="5.5" width="9" height="9" rx="2" fill="currentColor" /></svg>
+                </button>
+                <button v-else class="row-action" :aria-label="`叫醒${member.display_name}`" :title="`叫醒${member.display_name}`" @click="room.wakeAgent(member.id)">
+                  <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M10 3.5a4.5 4.5 0 0 0-4.5 4.5v2.6L4 13.2h12l-1.5-2.6V8A4.5 4.5 0 0 0 10 3.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" /><path d="M8.2 15.6a1.9 1.9 0 0 0 3.6 0" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
+                </button>
+              </template>
             </li>
           </ul>
         </section>
       </template>
+    </div>
+
+    <div v-if="room.state.room && room.state.loaded" class="quiet-row">
+      <span class="quiet-text">
+        <strong>🌙 全屋静音</strong>
+        <small>{{ quiet ? '消息照存，不叫醒 AI' : '开启后 AI 不会被叫醒' }}</small>
+      </span>
+      <button class="switch" role="switch" :aria-checked="quiet" aria-label="全屋静音" @click="room.setQuiet(!quiet)">
+        <span />
+      </button>
     </div>
 
     <button v-if="me" class="side-footer" :class="{ active: selected === me.id }" :style="{ '--member-color': memberColor(me) }" @click="emit('select', me.id)">

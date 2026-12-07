@@ -9,6 +9,36 @@ export interface Member {
 export interface Room {
   name: string
   reactions: string[]
+  /** Muted: messages are stored but wake nobody. Older servers omit it. */
+  quiet?: boolean
+}
+
+export interface Limits {
+  turns_per_day: number
+  turns_used_today: number
+}
+
+export type RunStatus = 'running' | 'ok' | 'pass' | 'stopped' | 'timeout' | 'error' | 'interrupted'
+
+export interface LastRun {
+  started_at: string
+  finished_at: string | null
+  status: RunStatus
+  trigger: 'human' | 'agent'
+}
+
+export interface AgentStats {
+  runs_today: number
+  turns_today: number
+  cost_today_usd: number | null
+  last_run: LastRun | null
+}
+
+export interface Run extends LastRun {
+  id: number
+  message_id: number | null
+  cost_usd: number | null
+  error: string | null
 }
 
 export interface Message {
@@ -41,6 +71,8 @@ export type ServerEvent =
       online: string[]
       typing: string[]
       activity?: Record<string, Activity>
+      limits?: Limits
+      agents?: Record<string, AgentStats>
       messages: Message[]
       has_more: boolean
     }
@@ -60,6 +92,25 @@ export type ServerEvent =
       type: 'message.discarded'
       run_id: RunId
       author: string
+      reason?: 'stopped' | null
+    }
+  | {
+      type: 'agent.stats'
+      member_id: string
+      stats: AgentStats
+    }
+  | {
+      type: 'limits'
+      limits: Limits
+    }
+  | {
+      type: 'room.updated'
+      room: Room
+    }
+  | {
+      type: 'runs'
+      member_id: string
+      runs: Run[]
     }
   | {
       type: 'typing'
@@ -110,6 +161,10 @@ export type ClientEvent =
       message_id: number
       emoji: string
     }
+  | { type: 'agent.stop', member_id: string }
+  | { type: 'agent.wake', member_id: string }
+  | { type: 'room.quiet', quiet: boolean }
+  | { type: 'runs.list', member_id: string }
 
 function object(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -155,6 +210,16 @@ function room(value: unknown): value is Room {
   return object(value) && typeof value.name === 'string' && strings(value.reactions)
 }
 
+function limits(value: unknown): value is Limits {
+  return object(value) && Number.isInteger(value.turns_per_day) && Number.isInteger(value.turns_used_today)
+}
+
+function stats(value: unknown): value is AgentStats {
+  return object(value) && Number.isInteger(value.runs_today) && Number.isInteger(value.turns_today)
+    && (value.cost_today_usd === null || typeof value.cost_today_usd === 'number')
+    && (value.last_run === null || (object(value.last_run) && typeof value.last_run.status === 'string'))
+}
+
 function runId(value: unknown): value is RunId {
   return typeof value === 'string' || Number.isSafeInteger(value)
 }
@@ -169,7 +234,9 @@ export function parseServerEvent(raw: string): ServerEvent | null {
         || !strings(value.online) || !strings(value.typing)
         || !messages(value.messages) || typeof value.has_more !== 'boolean'
         || (value.room !== undefined && !room(value.room))
-        || (value.activity !== undefined && !activity(value.activity))) return null
+        || (value.activity !== undefined && !activity(value.activity))
+        || (value.limits !== undefined && !limits(value.limits))
+        || (value.agents !== undefined && !(object(value.agents) && Object.values(value.agents).every(stats)))) return null
       break
     case 'message.created':
       if (!message(value.message)
@@ -182,6 +249,19 @@ export function parseServerEvent(raw: string): ServerEvent | null {
       break
     case 'message.discarded':
       if (!runId(value.run_id) || typeof value.author !== 'string') return null
+      break
+    case 'agent.stats':
+      if (typeof value.member_id !== 'string' || !stats(value.stats)) return null
+      break
+    case 'limits':
+      if (!limits(value.limits)) return null
+      break
+    case 'room.updated':
+      if (!room(value.room)) return null
+      break
+    case 'runs':
+      if (typeof value.member_id !== 'string' || !Array.isArray(value.runs)
+        || !value.runs.every((run) => object(run) && Number.isInteger(run.id) && typeof run.status === 'string')) return null
       break
     case 'typing':
       if (!strings(value.members)) return null

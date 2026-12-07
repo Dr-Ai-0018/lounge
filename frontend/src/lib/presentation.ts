@@ -96,3 +96,33 @@ export function joinNames(list: string[]): string {
   if (list.length <= 1) return list.join('')
   return `${list.slice(0, -1).join('、')}和${list.at(-1)}`
 }
+
+export function money(usd: number | null | undefined): string {
+  if (usd == null) return ''
+  return usd < 0.01 && usd > 0 ? '<$0.01' : `$${usd.toFixed(2)}`
+}
+
+export function ago(at: string, now = Date.now()): string {
+  const minutes = Math.round((now - Date.parse(at)) / 60000)
+  if (minutes < 1) return '刚刚'
+  if (minutes < 60) return `${minutes} 分钟前`
+  const hours = Math.round(minutes / 60)
+  if (hours < 24) return `${hours} 小时前`
+  return `${Math.round(hours / 24)} 天前`
+}
+
+export const RUN_STATUS: Record<string, string> = {
+  running: '进行中',
+  ok: '说了话',
+  pass: '没说话',
+  stopped: '被叫停',
+  timeout: '超时',
+  error: '出错',
+  interrupted: '被中断',
+}
+
+export function duration(start: string, end: string | null): string {
+  if (!end) return ''
+  const seconds = Math.max(0, Math.round((Date.parse(end) - Date.parse(start)) / 1000))
+  return seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`
+}

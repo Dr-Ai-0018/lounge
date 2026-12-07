@@ -44,7 +44,7 @@ watch(() => props.room.roomName.value, (name) => { document.title = name }, { im
       <h1>{{ room.roomName.value }}</h1>
       <div aria-live="polite">
         <Transition name="status" mode="out-in">
-          <p :key="status" :class="{ busy: awake.length > 0 }">{{ status }}</p>
+          <p :key="status" :class="{ busy: awake.length > 0 }"><span v-if="room.state.room?.quiet" class="quiet-badge">静音中</span>{{ status }}</p>
         </Transition>
       </div>
     </div>
@@ -95,6 +95,16 @@ h1 {
   line-height: 1.4;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.quiet-badge {
+  margin-right: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 600;
 }
 
 .room-text p.busy {

@@ -58,6 +58,13 @@ onBeforeUnmount(room.stop)
         <button aria-label="关闭错误提示" @click="room.state.error = ''">关闭</button>
       </div>
       <MessageList ref="list" :room="room" @reply="reply" />
+      <Transition name="notice">
+        <div v-if="room.state.notice" class="notice-toast" role="status">{{ room.state.notice }}</div>
+      </Transition>
+      <div v-if="room.state.room?.quiet" class="quiet-strip">
+        <span>🌙 客厅静音中：消息照常保存，但不会叫醒 AI</span>
+        <button class="text-button" @click="room.setQuiet(false)">解除</button>
+      </div>
       <Composer :room="room" @sent="onSent" />
     </main>
     <SidePanel :title="panelTitle" :open="panel !== null" @close="panel = null">

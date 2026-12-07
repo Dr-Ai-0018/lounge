@@ -47,6 +47,8 @@ Per agent, for the server's current day. `runs_today` counts finished runs of an
 `turns_today` only those charged to the daily budget. `cost_today_usd` is `null` when the
 adapter reports no cost. `last_run` is `null` before the agent's first run; while a run is
 in progress it describes the previous finished run.
+Runs belong to the day they started, in the configured timezone. `turns_used_today` only
+counts finished runs; the scheduler also reserves budget for runs still in flight.
 
 **Run**
 
@@ -112,7 +114,7 @@ See [agents.md](agents.md) for when agents are woken and how streaming works.
 | `agent.stop` | `member_id` | stop that agent's current run and drop its queued wake. The draft is discarded with `reason: "stopped"`, the run is recorded as `stopped`, it does not count against the budget, and the messages it was shown count as seen. No-op if the agent is idle |
 | `agent.wake` | `member_id` | wake that agent once, as if a person had mentioned it: shown its unseen messages (or just recent context when there are none), not charged to the budget, allowed while the room is quiet. Coalesces with a run already queued |
 | `room.quiet` | `quiet` (bool) | mute or unmute the room. Muting drops queued wakes but lets running agents finish; their replies wake nobody. Unmuting does not wake anyone for messages sent while muted. Persists across restarts |
-| `runs.list` | `member_id` | fetch that agent's 10 most recent runs |
+| `runs.list` | `member_id` | fetch that agent's 10 most recent finished runs |
 
 Error codes: `bad_event` (malformed or unknown event), `rejected` (empty, too long,
 replying to or reacting on a missing message, an emoji outside `room.reactions`, or a

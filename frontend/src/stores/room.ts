@@ -1,5 +1,5 @@
 import { computed, reactive } from 'vue'
-import type { Activity, Member, Message, Room, RunId, ServerEvent } from '../lib/protocol'
+import type { Activity, AgentStats, Limits, Member, Message, Room, Run, RunId, ServerEvent } from '../lib/protocol'
 import { createRoomSocket } from '../lib/socket'
 import type { ConnectionState } from '../lib/socket'
 
@@ -23,6 +23,10 @@ export function createRoomStore() {
     online: [] as string[],
     typing: [] as string[],
     activity: {} as Record<string, Activity>,
+    limits: null as Limits | null,
+    agents: {} as Record<string, AgentStats>,
+    runs: {} as Record<string, Run[]>,
+    notice: '',
     messages: [] as Message[],
     pending: [] as ChatRow[],
     drafts: [] as ChatRow[],
@@ -117,6 +121,8 @@ export function createRoomStore() {
         state.online = event.online
         state.typing = event.typing
         state.activity = event.activity ?? {}
+        state.limits = event.limits ?? null
+        state.agents = event.agents ?? {}
         settle(event.messages)
         state.messages = unique(event.messages)
         state.hasMore = event.has_more
@@ -157,6 +163,20 @@ export function createRoomStore() {
       }
       case 'message.discarded':
         state.drafts = state.drafts.filter((item) => item.run_id !== event.run_id)
+        if (event.reason === 'stopped') notify(`已让${member(event.author).display_name}停下`)
+        break
+      case 'agent.stats':
+        state.agents = { ...state.agents, [event.member_id]: event.stats }
+        break
+      case 'limits':
+        state.limits = event.limits
+        break
+      case 'room.updated':
+        if (state.room?.quiet !== event.room.quiet) notify(event.room.quiet ? '客厅静音了，大家先不说话' : '静音解除，大家又能聊天了')
+        state.room = event.room
+        break
+      case 'runs':
+        state.runs = { ...state.runs, [event.member_id]: event.runs }
         break
       case 'typing':
         state.typing = event.members
@@ -271,8 +291,21 @@ export function createRoomStore() {
     }, 12_000)
   }
 
+  let noticeTimer: ReturnType<typeof setTimeout> | undefined
+  function notify(text: string) {
+    state.notice = text
+    clearTimeout(noticeTimer)
+    noticeTimer = setTimeout(() => { state.notice = '' }, 3200)
+  }
+
   return {
     state,
+    stopAgent: (id: string) => socket.send({ type: 'agent.stop', member_id: id }),
+    wakeAgent(id: string) {
+      if (socket.send({ type: 'agent.wake', member_id: id })) notify(`去叫${member(id).display_name}了`)
+    },
+    setQuiet: (quiet: boolean) => socket.send({ type: 'room.quiet', quiet }),
+    listRuns: (id: string) => socket.send({ type: 'runs.list', member_id: id }),
     rows,
     roomName,
     member,
@@ -296,6 +329,7 @@ export function createRoomStore() {
       finishHistory()
       for (const timer of acknowledgements.values()) clearTimeout(timer)
       acknowledgements.clear()
+      clearTimeout(noticeTimer)
     },
   }
 }
