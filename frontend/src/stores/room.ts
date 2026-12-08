@@ -1,5 +1,5 @@
 import { computed, reactive } from 'vue'
-import type { Activity, AgentStats, Limits, Member, Message, Room, Run, RunId, ServerEvent } from '../lib/protocol'
+import type { Activity, AgentStats, Limits, Member, Message, Room, Run, RunId, ScheduleEntry, ServerEvent } from '../lib/protocol'
 import { createRoomSocket } from '../lib/socket'
 import { logout, sessionState } from '../lib/auth'
 import type { ConnectionState } from '../lib/socket'
@@ -29,6 +29,7 @@ export function createRoomStore() {
     typing: [] as string[],
     activity: {} as Record<string, Activity>,
     limits: null as Limits | null,
+    schedule: {} as Record<string, ScheduleEntry>,
     agents: {} as Record<string, AgentStats>,
     runs: {} as Record<string, Run[]>,
     notice: '',
@@ -132,6 +133,7 @@ export function createRoomStore() {
         state.typing = event.typing
         state.activity = event.activity ?? {}
         state.limits = event.limits ?? null
+        state.schedule = event.schedule ?? {}
         state.agents = event.agents ?? {}
         settle(event.messages)
         state.messages = unique(event.messages)
@@ -190,6 +192,9 @@ export function createRoomStore() {
         break
       case 'typing':
         state.typing = event.members
+        break
+      case 'schedule.updated':
+        state.schedule = event.schedule
         break
       case 'presence':
         state.online = event.online

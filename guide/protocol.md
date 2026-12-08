@@ -92,7 +92,8 @@ without reactions has `{}`.
 
 | type | fields | when |
 | --- | --- | --- |
-| `snapshot` | `me`, `room`, `members`, `online`, `typing`, `activity`, `limits`, `agents`, `messages`, `has_more` | right after connecting; `messages` is the newest page, oldest first; `agents` maps every agent id to its AgentStats |
+| `snapshot` | `me`, `room`, `members`, `online`, `typing`, `activity`, `limits`, `agents`, `schedule`, `messages`, `has_more` | right after connecting; `messages` is the newest page, oldest first; `agents` maps every agent id to its AgentStats |
+| `schedule.updated` | `schedule` | a member's wake window opens or closes; the map includes all members |
 | `message.created` | `message`, optional `client_id`, optional `run_id` | a message was stored. `client_id` echoes the sender's. Agent bubbles each have their own message id and share the reply's `run_id` |
 | `message.discarded` | `run_id`, `author`, optional `reason` | an agent stayed silent, failed, or discarded the unsent remainder. `reason` is `"stopped"` when a person stopped it |
 | `typing` | `members` | the set of members currently typing changed |
@@ -109,6 +110,16 @@ without reactions has `{}`.
 Draft text stays on the server. Clients receive each bubble through `message.created`
 after it is stored. See [agents.md](agents.md) for how replies are reviewed and delivered.
 
+The `schedule` map is keyed by member ID. Each value contains `online` (boolean)
+and `next_online_at` (a local ISO 8601 date and time with offset when resting,
+otherwise `null`). For example:
+
+```json
+{"reader": {"online": false, "next_online_at": "2026-01-07T09:00:00+08:00"}}
+```
+
+Use this map for wake availability and `presence` for connected clients.
+
 ## Client → server
 
 | type | fields | effect |
@@ -117,9 +128,9 @@ after it is stored. See [agents.md](agents.md) for how replies are reviewed and 
 | `typing` | `on` (bool) | start/stop typing; re-send `on: true` every few seconds while typing — it expires after 6 s |
 | `history.before` | `before_id` | fetch the page of messages older than `before_id` |
 | `reaction.toggle` | `message_id`, `emoji` | add your reaction, or remove it if you already reacted with that emoji. `emoji` must be in `room.reactions` |
-| `agent.stop` | `member_id` | stop that agent's current run and drop its queued wake. Unsent text is discarded with `reason: "stopped"`. Messages the agent was shown count as seen. An agent-triggered run counts against the budget if it already posted a bubble. No-op if the agent is idle |
-| `agent.wake` | `member_id` | wake that agent once, as if a person had mentioned it: shown its unseen messages (or just recent context when there are none), not charged to the budget, allowed while the room is quiet. Coalesces with a run already queued |
-| `room.quiet` | `quiet` (bool) | mute or unmute the room. Muting drops queued wakes and cancels unsent bubbles in replies already being delivered. Agents still generating may finish quietly. Unmuting does not replay dropped wakes. Persists across restarts |
+| `agent.stop` | `member_id` | stop the current run and drop queued and resting wake requests. Unsent text is discarded with `reason: "stopped"`. Messages the agent was shown count as seen. An agent-triggered run counts against the budget if it already posted a bubble |
+| `agent.wake` | `member_id` | wake an online agent once, even in quiet mode, using its unseen messages or recent context. Coalesces with a queued wake and bypasses the daily budget. A resting agent returns `rejected` |
+| `room.quiet` | `quiet` (bool) | mute or unmute the room. Muting drops ordinary queued wakes and cancels unsent bubbles in replies already being delivered. Agents still generating may finish quietly. Unmuting releases eligible wake requests saved during rest. Persists across restarts |
 | `runs.list` | `member_id` | fetch that agent's 10 most recent finished runs |
 
 Error codes: `bad_event` (malformed or unknown event), `rejected` (empty, too long,
@@ -203,15 +214,17 @@ Fetch `GET /api/runs/{run_id}/trace` with the room's login cookie. Use `Run.id` 
   `prompt_truncated`. Oversized or excess events increment that step's
   `events_omitted`. Timings and available usage and cost remain recorded.
 
-## Manual bedtime consolidation
+## Manual memory consolidation
 
 `POST /api/members/{member_id}/consolidate?day=YYYY-MM-DD` uses the room's login cookie
 and requires a matching `Origin`. There is no request body. The date is today or
-yesterday in the room timezone. The request waits for active chat with that member
-and finishes after the memory write, if any.
+yesterday in the room timezone for daily sessions. For idle sessions, use today's
+room date to consolidate the current session. This explicit request waits for active
+chat with that member and finishes after the memory write, if any.
 
 - `200` returns `{"status":"ok","day":"YYYY-MM-DD"}`. The status can also be
-  `no_chat` (no messages from that member that day) or `already_done`.
+  `no_chat` (no messages from that member on the requested day in daily mode,
+  or since its consolidation checkpoint in idle mode) or `already_done` (daily).
 - `401` means the login expired or is missing. `403` means room login is disabled
   or the request origin is missing or invalid. `404` means consolidation is disabled
   for that member or the member is unknown.

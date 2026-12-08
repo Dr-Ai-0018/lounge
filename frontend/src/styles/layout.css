@@ -795,3 +795,9 @@ kbd {
   margin: 8px auto 0;
   color: var(--danger);
 }
+
+/* Resting by their own schedule: the row dims a little, like a lamp turned down. */
+.member-row.resting .avatar,
+.member-row.resting .member-row-text {
+  opacity: 0.55;
+}

@@ -73,19 +73,28 @@ export function mentionParts(body: string, members: Member[]) {
   return parts
 }
 
-export type PresenceTone = 'thinking' | 'typing' | 'idle' | 'online' | 'away'
+export type PresenceTone = 'thinking' | 'typing' | 'idle' | 'resting' | 'online' | 'away'
 
 interface PresenceState {
   me: string
   online: string[]
   typing: string[]
   activity: Record<string, string>
+  schedule?: Record<string, { online: boolean, next_online_at: string | null }>
+}
+
+/** 休息中 · 9:00 回来 (the time is the room's wall clock, as the server wrote it). */
+function restingLabel(at: string | null): string {
+  const time = at?.match(/T(\d{2}):(\d{2})/)
+  return time ? `休息中 · ${Number(time[1])}:${time[2]} 回来` : '休息中'
 }
 
 /** What a member is up to right now, as a short label and a tone for the status dot. */
 export function presence(state: PresenceState, member: Member): { label: string, tone: PresenceTone } {
   if (state.activity[member.id] === 'thinking') return { label: '在想…', tone: 'thinking' }
   if (state.typing.includes(member.id)) return { label: '正在输入…', tone: 'typing' }
+  const rest = state.schedule?.[member.id]
+  if (rest && !rest.online) return { label: restingLabel(rest.next_online_at), tone: 'resting' }
   if (member.kind === 'agent') return { label: '空闲', tone: 'idle' }
   if (member.id === state.me || state.online.includes(member.id)) return { label: '在线', tone: 'online' }
   return { label: '不在', tone: 'away' }

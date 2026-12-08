@@ -13,6 +13,12 @@ export interface Room {
   quiet?: boolean
 }
 
+/** A member's wake window right now; members without a window are always online. */
+export interface ScheduleEntry {
+  online: boolean
+  next_online_at: string | null
+}
+
 export interface Limits {
   turns_per_day: number
   turns_used_today: number
@@ -75,6 +81,7 @@ export type ServerEvent =
       activity?: Record<string, Activity>
       limits?: Limits
       agents?: Record<string, AgentStats>
+      schedule?: Record<string, ScheduleEntry>
       messages: Message[]
       has_more: boolean
     }
@@ -117,6 +124,10 @@ export type ServerEvent =
   | {
       type: 'typing'
       members: string[]
+    }
+  | {
+      type: 'schedule.updated'
+      schedule: Record<string, ScheduleEntry>
     }
   | {
       type: 'presence'
@@ -196,6 +207,12 @@ function activity(value: unknown): value is Record<string, Activity> {
   return object(value) && Object.values(value).every((state) => state === 'thinking' || state === 'typing')
 }
 
+function schedule(value: unknown): value is Record<string, ScheduleEntry> {
+  return object(value) && Object.values(value).every((entry) => object(entry)
+    && typeof entry.online === 'boolean'
+    && (entry.next_online_at === null || typeof entry.next_online_at === 'string'))
+}
+
 function messages(value: unknown): value is Message[] {
   return Array.isArray(value) && value.every(message)
 }
@@ -238,6 +255,7 @@ export function parseServerEvent(raw: string): ServerEvent | null {
         || (value.room !== undefined && !room(value.room))
         || (value.activity !== undefined && !activity(value.activity))
         || (value.limits !== undefined && !limits(value.limits))
+        || (value.schedule !== undefined && !schedule(value.schedule))
         || (value.agents !== undefined && !(object(value.agents) && Object.values(value.agents).every(stats)))) return null
       break
     case 'message.created':
@@ -267,6 +285,9 @@ export function parseServerEvent(raw: string): ServerEvent | null {
       break
     case 'typing':
       if (!strings(value.members)) return null
+      break
+    case 'schedule.updated':
+      if (!schedule(value.schedule)) return null
       break
     case 'presence':
       if (!strings(value.online)) return null

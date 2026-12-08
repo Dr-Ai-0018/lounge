@@ -8,6 +8,7 @@ a message pointing at the offending field.
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from pathlib import Path
 from typing import Annotated, Literal
@@ -147,8 +148,31 @@ class MemoryConfig(_Strict):
 
 
 class RhythmConfig(_Strict):
-    session: Literal["persistent", "daily"] = "persistent"
+    session: Literal["persistent", "daily", "idle"] = "persistent"
+    idle_rotate_minutes: int | None = Field(None, gt=0, strict=True)
     consolidate: bool = False
+
+    @model_validator(mode="after")
+    def _idle_threshold(self) -> RhythmConfig:
+        if (self.session == "idle") != (self.idle_rotate_minutes is not None):
+            raise ValueError("idle_rotate_minutes is required and only used for idle sessions")
+        return self
+
+
+class ScheduleConfig(_Strict):
+    online: list[str] | None = Field(None, min_length=1)
+
+    @field_validator("online")
+    @classmethod
+    def _valid_windows(cls, windows: list[str] | None) -> list[str] | None:
+        for window in windows or ():
+            if not re.fullmatch(
+                r"(?:[01][0-9]|2[0-3]):[0-5][0-9]-(?:[01][0-9]|2[0-3]):[0-5][0-9]", window
+            ):
+                raise ValueError("online windows must use HH:MM-HH:MM")
+            if window[:5] == window[6:]:
+                raise ValueError("online windows need different start and end times")
+        return windows
 
 
 class MemberConfig(_Strict):
@@ -164,6 +188,7 @@ class MemberConfig(_Strict):
     adapter: AdapterConfig | None = None
     memory: MemoryConfig | None = None
     rhythm: RhythmConfig = Field(default_factory=RhythmConfig)
+    schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
 
     @model_validator(mode="after")
     def _adapter_matches_kind(self) -> MemberConfig:
@@ -171,14 +196,20 @@ class MemberConfig(_Strict):
             raise ValueError(f"agent {self.id!r} needs an [members.adapter] table")
         if self.kind == "human" and (self.adapter is not None or self.persona_file is not None):
             raise ValueError(f"human {self.id!r} cannot have an adapter or persona_file")
-        if self.kind == "human" and (self.memory is not None or self.rhythm != RhythmConfig()):
-            raise ValueError("memory and rhythm are agent settings")
-        if self.rhythm.session == "daily" and self.memory is None:
-            raise ValueError("daily sessions need a [members.memory] table")
-        if self.rhythm.consolidate and (
-            self.rhythm.session != "daily" or isinstance(self.adapter, CommandAdapter)
+        if self.kind == "human" and (
+            self.memory is not None
+            or self.rhythm != RhythmConfig()
+            or self.schedule.online is not None
         ):
-            raise ValueError("consolidation needs a daily session and a session adapter")
+            raise ValueError("memory, rhythm and schedule are agent settings")
+        if self.rhythm.session in ("daily", "idle") and self.memory is None:
+            raise ValueError("daily and idle sessions need a [members.memory] table")
+        if self.rhythm.session == "idle" and isinstance(self.adapter, CommandAdapter):
+            raise ValueError("idle sessions need a session adapter")
+        if self.rhythm.consolidate and (
+            self.rhythm.session == "persistent" or isinstance(self.adapter, CommandAdapter)
+        ):
+            raise ValueError("consolidation needs daily or idle rotation and a session adapter")
         if self.memory is not None and (
             (isinstance(self.adapter, ClaudeCliAdapter) and self.adapter.allow_tools)
             or (isinstance(self.adapter, CodexCliAdapter) and self.adapter.sandbox != "read-only")
