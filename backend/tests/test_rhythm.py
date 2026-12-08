@@ -131,7 +131,7 @@ def test_schedule_uses_wall_time_including_skipped_dst_boundary():
     ("notes", "error"),
     [
         ('{"lore":"first","lore":"second"}', "duplicate keys"),
-        ('{"lore":"' + "x" * 401 + '"}', "lore.md exceeds its 400 token budget"),
+        ('{"lore":"' + "灯" * 301 + '"}', "lore.md exceeds its 300 token budget"),
     ],
 )
 async def test_idle_rotates_after_success_and_only_publishes_valid_memory(
@@ -244,6 +244,74 @@ async def test_idle_rotates_after_success_and_only_publishes_valid_memory(
         await engine.idle()
         assert adapter.calls[7][1] is None
         assert "第一行交单行 JSON" not in adapter.calls[7][0]
+        await engine.close()
+
+
+@pytest.mark.parametrize(
+    ("session", "problem", "error"),
+    [
+        ("idle", "oversized_note", "people.md exceeds its 400 token budget"),
+        ("daily", "invalid_utf8", "people.md must be valid UTF-8"),
+        ("persistent", "linked_note", "people.md"),
+        ("idle", "oversized_persona", "persona_file exceeds its 3000 byte limit"),
+    ],
+)
+async def test_bad_memory_keeps_wake_working(tmp_path, clock, caplog, session, problem, error):
+    directory = tmp_path / "memory"
+    directory.mkdir()
+    fallback = tmp_path / "fallback.md"
+    persona = "我是位读者。" + "灯" * 365
+    fallback.write_text(persona, encoding="utf-8")
+    agent_config = {"memory": {"dir": directory}, "persona_file": fallback}
+    if session != "persistent":
+        agent_config["adapter"] = {"type": "codex_cli"}
+        agent_config["rhythm"] = {"session": session, "consolidate": True}
+        if session == "idle":
+            agent_config["rhythm"]["idle_rotate_minutes"] = 60
+        adapter = SessionScript(
+            Final("我在。", session_id="fixture-first"),
+            Final("照常回复。", session_id="fixture-next"),
+        )
+    else:
+        adapter = PassScript("我在。", "照常回复。")
+    config = config_for(tmp_path, **agent_config)
+    (directory / "lore.md").write_text("还能读到的旧故事", encoding="utf-8")
+
+    with closing(Store(config.server.data_dir, RunLogConfig(retention_runs=20))) as store:
+        chat, engine = room(config, store, adapter)
+        first = await chat.post("person", "打个招呼 @Reader")
+        await engine.idle()
+        first_prompt = adapter.prompts[0] if session == "persistent" else adapter.calls[0][0]
+        assert persona in first_prompt
+        assert "还能读到的旧故事" in first_prompt
+        note = directory / "people.md"
+        if problem == "oversized_note":
+            note.write_text("灯" * 401, encoding="utf-8")
+        elif problem == "invalid_utf8":
+            note.write_bytes(b"\xff")
+        elif problem == "linked_note":
+            note.symlink_to(fallback)
+        else:
+            fallback.write_text("灯" * 1001, encoding="utf-8")
+        clock.advance(hours=3)
+        next_message = await chat.post("person", "又回来看看 @Reader")
+        await engine.idle()
+        prompt = adapter.prompts[1] if session == "persistent" else adapter.calls[1][0]
+        assert "又回来看看" in prompt
+        assert "还能读到的旧故事" not in prompt
+        assert "第一行交单行 JSON" not in prompt
+        assert await store.get_cursor("reader") == next_message.id
+        if session != "persistent":
+            assert await store.agent_session("reader") == ("fixture-next", "fixture-first")
+        if session == "idle":
+            assert await store.get_state("idle-memory-through:reader") == str(first.id)
+        run = (await store.recent_runs("reader", 1))[0]
+        assert run["status"] == "ok" and run["error"] is None
+        trace = await store.run_trace(run["id"])
+        read, generate, deliver = trace["steps"]
+        assert read["name"] == "memory_read" and read["status"] == "error"
+        assert error in read["error"] and error in caplog.text
+        assert generate["status"] == deliver["status"] == "ok"
         await engine.close()
 
 
@@ -604,8 +672,10 @@ async def test_drowsy_cutoff_is_clamped_to_the_bedtime_range(tmp_path, monkeypat
     schedule = schedule_jitter.JitteredSchedule(
         ["08:30-13:30", "14:30-00:30"], ("23:45", "00:45"), 60, 0, UTC
     )
-    cutoff = datetime(2026, 1, 7, 0, 45, tzinfo=UTC) if take_latest else datetime(
-        2026, 1, 6, 23, 45, tzinfo=UTC
+    cutoff = (
+        datetime(2026, 1, 7, 0, 45, tzinfo=UTC)
+        if take_latest
+        else datetime(2026, 1, 6, 23, 45, tzinfo=UTC)
     )
     with closing(Store(tmp_path)) as store:
         await schedule.prepare(store, "reader", cutoff.date())

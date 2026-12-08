@@ -14,6 +14,7 @@ from contextlib import closing
 from .auth import check_auth, hash_password, new_totp_secret, totp_uri
 from .config import CONFIG_ENV, ConfigError, load_config
 from .store import Store
+from .wake.memory import check_personas
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -38,6 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check":
         try:
             check_auth(config)
+            check_personas(config)
         except ConfigError as exc:
             print(f"lounge: {exc}", file=sys.stderr)
             return 2

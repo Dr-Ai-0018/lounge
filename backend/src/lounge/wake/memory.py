@@ -11,70 +11,127 @@ from datetime import date, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ..config import MemoryConfig
+from ..config import ConfigError, LoungeConfig, MemberConfig, MemoryConfig
 
 SECTION_BUDGETS = {
-    "persona": 600,
-    "people": 600,
-    "lore": 400,
-    "threads": 300,
-    "days": 700,
+    "people": 400,
+    "lore": 300,
+    "threads": 250,
+    "days": 550,
     "notes-to-self": 150,
 }
-EDITABLE = tuple(name for name in SECTION_BUDGETS if name != "persona")
+EDITABLE = tuple(SECTION_BUDGETS)
+PERSONA_MAX_BYTES = 3000
 BACKUP_DAYS = 14
+# Han, kana, Hangul, Bopomofo, and East Asian punctuation and compatibility forms.
+CJK = re.compile(
+    r"[\u1100-\u11ff\u2e80-\u2fff\u3000-\u30ff\u3100-\u312f\u3130-\u318f"
+    r"\u31a0-\u31bf\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\ua960-\ua97f"
+    r"\uac00-\ud7ff\uf900-\ufaff\uff01-\uff60\uff66-\uff9f"
+    r"\U0001b000-\U0001b16f\U00020000-\U0002fa1f\U00030000-\U000323af]"
+)
 
 
 class MemoryError_(ValueError):
     """The memory package or proposed change does not meet the file contract."""
 
 
-def _token_bound(text: str) -> int:
-    # A byte-level upper bound independent of the CLI provider and tokenizer.
+def _estimate_tokens(text: str) -> int:
+    other = CJK.sub("", text)
     try:
-        return len(text.encode("utf-8"))
+        other_bytes = len(other.encode("utf-8"))
     except UnicodeEncodeError as exc:
         raise MemoryError_("memory must be valid UTF-8") from exc
+    return len(text) - len(other) + (other_bytes + 2) // 3
 
 
 def memory_packet(sections: dict[str, str]) -> str:
     return "\n\n".join(
         f"## {name}\n{text.strip()}"
-        for name in SECTION_BUDGETS
+        for name in ("persona", *EDITABLE)
         if (text := sections.get(name, "")).strip()
     )
 
 
-def validate_memory(config: MemoryConfig, sections: dict[str, str]) -> None:
-    for name, text in sections.items():
-        if _token_bound(text) > SECTION_BUDGETS[name]:
+def _validate_notes(config: MemoryConfig, sections: dict[str, str]) -> None:
+    notes = {name: sections[name] for name in EDITABLE if name in sections}
+    for name, text in notes.items():
+        if _estimate_tokens(text) > SECTION_BUDGETS[name]:
             raise MemoryError_(f"{name}.md exceeds its {SECTION_BUDGETS[name]} token budget")
-    if _token_bound(memory_packet(sections)) > config.budget_tokens:
+    if _estimate_tokens(memory_packet(notes)) > config.budget_tokens:
         raise MemoryError_(f"memory package exceeds its {config.budget_tokens} token budget")
+
+
+def _read_text(
+    path: Path, label: str, max_bytes: int, overflow: str, *, follow_symlinks: bool = False
+) -> str | None:
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if not follow_symlinks:
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise MemoryError_(f"{label} must be a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as file:
+            raw = file.read(max_bytes + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > max_bytes:
+        raise MemoryError_(overflow)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise MemoryError_(f"{label} must be valid UTF-8") from exc
+
+
+def _read_persona(path: Path, label: str, *, follow_symlinks: bool = False) -> str | None:
+    return _read_text(
+        path,
+        label,
+        PERSONA_MAX_BYTES,
+        f"{label} exceeds its {PERSONA_MAX_BYTES} byte limit",
+        follow_symlinks=follow_symlinks,
+    )
+
+
+def read_persona_file(agent: MemberConfig) -> str | None:
+    if agent.persona_file is None:
+        return None
+    persona = _read_persona(agent.persona_file, "persona_file", follow_symlinks=True)
+    if persona is None:
+        raise MemoryError_("persona_file is missing")
+    return persona
+
+
+def check_personas(config: LoungeConfig) -> None:
+    for agent in config.agents:
+        try:
+            if agent.memory is not None:
+                _read_persona(agent.memory.dir / "persona.md", "persona.md")
+            read_persona_file(agent)
+        except (MemoryError_, OSError) as exc:
+            raise ConfigError(f"member {agent.id}: {exc}") from exc
 
 
 def read_memory(config: MemoryConfig) -> dict[str, str]:
     if not config.dir.is_dir():
         raise MemoryError_("memory directory is missing")
     sections = {}
+    persona = _read_persona(config.dir / "persona.md", "persona.md")
+    if persona is not None:
+        sections["persona"] = persona
     for name, limit in SECTION_BUDGETS.items():
         path = config.dir / f"{name}.md"
-        try:
-            # Refuse links and special files. The configured directory is the write boundary.
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            continue
-        with os.fdopen(fd, "rb") as file:
-            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-                raise MemoryError_(f"{path.name} must be a regular file")
-            raw = file.read(limit + 1)
-        if len(raw) > limit:
-            raise MemoryError_(f"{path.name} exceeds its {limit} token budget")
-        try:
-            sections[name] = raw.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise MemoryError_(f"{path.name} must be valid UTF-8") from exc
-    validate_memory(config, sections)
+        # An estimated token covers at most four bytes for supplementary CJK characters.
+        value = _read_text(
+            path, path.name, 4 * limit, f"{path.name} exceeds its {limit} token budget"
+        )
+        if value is not None:
+            sections[name] = value
+    _validate_notes(config, sections)
     return sections
 
 
@@ -88,8 +145,8 @@ def _unique_object(items: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def parse_update(text: str) -> dict[str, str]:
-    # Accept JSON escaping, including an output where every character is escaped.
-    if len(text) > 12 * sum(SECTION_BUDGETS[name] for name in EDITABLE) + 1024:
+    # One estimated token can cover three ASCII characters, each escaped as six in JSON.
+    if len(text) > 18 * sum(SECTION_BUDGETS.values()) + 1024:
         raise MemoryError_("memory update is too large")
     text = text.strip()
     if text.startswith("```json\n") and text.endswith("\n```"):
@@ -130,10 +187,10 @@ def publish_memory(
     day: date,
     original: dict[str, str],
     updates: dict[str, str],
-    *,
-    fallback_persona: str,
 ) -> None:
-    validate_memory(config, {"persona": fallback_persona} | original | updates)
+    if updates.keys() - SECTION_BUDGETS.keys():
+        raise MemoryError_("memory update contains an unknown section")
+    _validate_notes(config, original | updates)
     if read_memory(config) != original:
         raise MemoryError_("memory changed during consolidation; try again")
     changed = {name: value for name, value in updates.items() if original.get(name) != value}

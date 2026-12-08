@@ -10,7 +10,8 @@ Relative paths in the file resolve against the file's own directory. Validate wi
 uv run --project backend lounge --config path/to/lounge.toml check
 ```
 
-An invalid config refuses to start and names the offending field.
+An invalid TOML config refuses to start and names the offending field.
+The `check` command also validates persona files for each configured member.
 
 ## `[server]`
 
@@ -111,21 +112,28 @@ Custom `command` adapters are trusted local executables and can read the memory
 packet on each wake. They cannot use bedtime consolidation because they have no session.
 
 The directory holds first-person Markdown files. Missing notes start empty.
-`persona.md` falls back to `persona_file` or a brief self-introduction if absent.
+The member maintains `persona.md` separately. When it is absent, Lounge uses
+`persona_file` or a brief self-introduction. Both persona sources must be valid UTF-8
+and each has a separate 3000-byte limit. `lounge check` validates both sources when
+present and reports a missing file if `persona_file` was explicitly configured.
 
 | file | budget | content |
 | --- | ---: | --- |
-| `persona.md` | 600 | identity and voice, maintained separately |
-| `people.md` | 600 | impressions of people |
-| `lore.md` | 400 | shared jokes and habits |
-| `threads.md` | 300 | unfinished topics and dates |
-| `days.md` | 700 | daily notes and short monthly recollections |
+| `people.md` | 400 | impressions of people |
+| `lore.md` | 300 | shared jokes and habits |
+| `threads.md` | 250 | unfinished topics and dates |
+| `days.md` | 550 | daily notes and short monthly recollections |
 | `notes-to-self.md` | 150 | reminders to myself |
 
-`budget_tokens` defaults to `2750` for the entire packet, including section headings.
-Lounge counts UTF-8 bytes as a conservative token upper bound across both providers.
-Chinese characters usually count as three units with this check. Over-budget notes
-produce an error so the existing notes can be shortened before retrying.
+`budget_tokens` defaults to `1700` for all editable notes, including their section
+headings. Each CJK character counts as one estimated token. Lounge divides the
+combined UTF-8 byte count of the remaining characters by three and rounds up.
+The estimate is independent of the adapter's tokenizer. Persona text and its heading
+are outside the editable budget.
+
+If reading or validating the memory packet fails, Lounge records the error in the
+wake trace and server log. The member can still reply using the chat context.
+Consolidation rejects over-budget updates before writing.
 
 ### `[members.schedule]`
 

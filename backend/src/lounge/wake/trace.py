@@ -11,8 +11,8 @@ from typing import Any
 
 MAX_TRACE_BYTES = 1024 * 1024
 PROMPT_BYTES = 128 * 1024
-# A run has at most three prompts and four steps. Leave room for timings,
-# accounting and errors even when CLI output fills the event budget.
+# Leave room for prompts, timings, accounting and errors even when CLI output
+# fills the event budget.
 EVENT_BYTES = MAX_TRACE_BYTES - 3 * PROMPT_BYTES - 64 * 1024
 ERROR_CHARS = 1000
 
