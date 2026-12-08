@@ -6,6 +6,7 @@ the room can write anything, and a woken agent must not treat it as a command ch
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -20,9 +21,11 @@ END_MARKER = "[[end]]"
 SLEEP_MARKER = "[[sleep]]"
 REACT_PREFIX = "[[react:"
 LOOK_PREFIX = "[[look:"
+REPLY_PREFIX = "[[reply:"
 MAX_MARKER_CHARS = 40
 REACT_PATTERN = re.compile(r"\[\[react:(.*?)\]\]", re.DOTALL)
 LOOK_PATTERN = re.compile(r"\[\[look:(.*?)\]\]", re.DOTALL)
+REPLY_PATTERN = re.compile(r"\[\[reply:(.*?)\]\]", re.DOTALL)
 
 
 def _name(config: LoungeConfig, member_id: str) -> str:
@@ -38,7 +41,12 @@ def _local_time(config: LoungeConfig, created_at: str) -> str:
 def format_message(config: LoungeConfig, msg: Message) -> str:
     head = f"#{msg.id} {_local_time(config, msg.created_at)} {_name(config, msg.author)}"
     if msg.reply_to is not None:
-        head += f" (replying to #{msg.reply_to})"
+        preview = (
+            f" {json.dumps(msg.reply_preview, ensure_ascii=False)}"
+            if msg.reply_preview is not None
+            else ""
+        )
+        head += f" (replying to #{msg.reply_to}{preview})"
     return f"[{head}]\n{msg.body}"
 
 
@@ -91,6 +99,7 @@ def build_prompt(
         ]
     if first_context is not None:
         lines.extend((f"Here with you: {others}.", rules))
+    lines.append("[[reply:#42]] quotes message #42 if it's listed in this wake.")
     if agent_turns_left is not None:
         lines.append(f"Back-and-forth left today without a human: {agent_turns_left}.")
     lines += [""]
@@ -204,14 +213,22 @@ def build_look_prompt(config: LoungeConfig, target: int, history: list[Message],
     )
 
 
-def parse_look(text: str) -> tuple[str, int | None]:
+def _parse_target(text: str, pattern: re.Pattern[str]) -> tuple[str, int | None]:
     target = None
-    for match in LOOK_PATTERN.finditer(text):
+    for match in pattern.finditer(text):
         payload = match[1]
         if re.fullmatch(r"#[0-9]{1,19}", payload) and 0 < int(payload[1:]) < 2**63:
             target = int(payload[1:])
             break
-    return LOOK_PATTERN.sub("", text).strip(), target
+    return pattern.sub("", text).strip(), target
+
+
+def parse_look(text: str) -> tuple[str, int | None]:
+    return _parse_target(text, LOOK_PATTERN)
+
+
+def parse_reply_target(text: str) -> tuple[str, int | None]:
+    return _parse_target(text, REPLY_PATTERN)
 
 
 def parse_reply(text: str) -> tuple[str, bool]:
@@ -269,11 +286,13 @@ class MarkerFilter:
             if marker:
                 pos = start + len(marker)
                 continue
-            control = REACT_PATTERN.match(tail) or LOOK_PATTERN.match(tail)
+            control = (
+                REACT_PATTERN.match(tail) or LOOK_PATTERN.match(tail) or REPLY_PATTERN.match(tail)
+            )
             if control:
                 pos = start + control.end()
                 continue
-            prefixes = (REACT_PREFIX, LOOK_PREFIX)
+            prefixes = (REACT_PREFIX, LOOK_PREFIX, REPLY_PREFIX)
             possible = any(m.startswith(tail) for m in (*self.MARKERS, *prefixes))
             if possible or (tail.startswith(prefixes) and len(tail) < MAX_MARKER_CHARS):
                 self._held = tail

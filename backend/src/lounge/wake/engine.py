@@ -44,6 +44,7 @@ from .prompt import (
     parse_look,
     parse_reactions,
     parse_reply,
+    parse_reply_target,
 )
 from .rhythm import MemorySnapshot, SessionMemory, read_persona
 from .schedule import DailySchedule
@@ -92,6 +93,7 @@ class _ActiveRun:
     session_id: str | None = None
     day: str | None = None
     idle_minutes: int | None = None
+    visible_message_ids: set[int] = field(default_factory=set)
 
     def interrupt(self, reason: str) -> None:
         if self.interruption is None:
@@ -566,7 +568,7 @@ class WakeEngine:
             initial_notice = self._record_skim(run, "generate", batch)
             memory = None
             if run.new_session and agent.rhythm.session == "idle":
-                prompt, memory = await self._memory.idle_prompt(
+                prompt, memory, run.visible_message_ids = await self._memory.idle_prompt(
                     agent, run.idle_minutes, batch, turns_left, initial_notice
                 )
             else:
@@ -604,9 +606,9 @@ class WakeEngine:
             if incoming.messages and self._asleep_at(agent.id, self._now()) is None:
                 run.check_interruption()
                 notice = self._record_skim(run, "recheck", incoming)
-                prompt = build_recheck_prompt(
-                    self.config, incoming.messages, draft, skim_notice=notice
-                )
+                reviewed = await self.store.with_reply_previews(incoming.messages)
+                run.visible_message_ids.update(message.id for message in reviewed)
+                prompt = build_recheck_prompt(self.config, reviewed, draft, skim_notice=notice)
                 final = await self._generate(agent, run_id, run, "recheck", prompt, deadline)
                 seen = incoming.through
                 decision = await self._resolve_look(
@@ -756,6 +758,8 @@ class WakeEngine:
         run.trace.look = {"message_id": target, "found": False}
         history = await self.store.messages_around(target, through or 0)
         run.trace.look["found"] = bool(history)
+        run.visible_message_ids.update(message.id for message in history)
+        history = await self.store.with_reply_previews(history)
         keep_prior = prior_draft is not None and clean in ("", SEND_MARKER)
         draft = prior_draft if keep_prior else clean
         assert draft is not None
@@ -778,6 +782,9 @@ class WakeEngine:
         step: TraceStep,
     ) -> bool:
         text, reactions = parse_reactions(text)
+        text, reply_to = parse_reply_target(text)
+        if reply_to not in run.visible_message_ids:
+            reply_to = None
         body, ended = parse_reply(text)
         bubbles = [self.chat.validate_body(bubble) for bubble in split_bubbles(body)]
         for target, emoji in reactions:
@@ -795,7 +802,7 @@ class WakeEngine:
         if SLEEP_MARKER in text:
             await self._choose_bedtime(agent.id, run, step)
         if bubbles:
-            await self._post_bubbles(agent.id, run_id, run, bubbles, ended, step)
+            await self._post_bubbles(agent.id, run_id, run, bubbles, ended, step, reply_to=reply_to)
         return bool(bubbles) or not reactions
 
     async def _choose_bedtime(self, agent_id: str, run: _ActiveRun, step: TraceStep) -> None:
@@ -820,6 +827,8 @@ class WakeEngine:
         bubbles: list[str],
         ended: bool,
         step: TraceStep,
+        *,
+        reply_to: int | None,
     ) -> None:
         mentions: set[str] = set()
         reply_meta = (
@@ -841,6 +850,7 @@ class WakeEngine:
             message = await self.chat.post(
                 agent_id,
                 bubble,
+                reply_to=reply_to if index == 0 else None,
                 meta={**reply_meta, "end": True} if last and ended else reply_meta,
                 extra_event={"run_id": run_id},
                 notify_listeners=False,
@@ -864,6 +874,11 @@ class WakeEngine:
         *,
         private_memory: bool = False,
     ) -> Final:
+        if name in ("generate", "recheck"):
+            typing = self.hub.typing()
+            for member in self.config.members:
+                if member.kind == "human" and member.id in typing:
+                    prompt += f"\n\n{member.display_name}正在输入"
         self.hub.set_activity(agent.id, "thinking")
         with run.trace.step(name, prompt) as step:
             await self.store.save_run_trace(run_id, run.trace.dump())
@@ -960,7 +975,10 @@ class WakeEngine:
             assert run.day is not None
             first, yesterday = await self._memory.daily_context(agent, date.fromisoformat(run.day))
             recap_ids = {message.id for message in yesterday}
+            run.visible_message_ids.update(recap_ids)
             messages = [message for message in messages if message.id not in recap_ids]
+        run.visible_message_ids.update(message.id for message in messages)
+        messages = await self.store.with_reply_previews(messages)
         persona = read_persona(agent) if not continuing and first is None else None
         return build_prompt(
             self.config,
