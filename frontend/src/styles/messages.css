@@ -506,3 +506,16 @@
     gap: 8px;
   }
 }
+
+.message-thought {
+  min-width: 0;
+  max-width: 100%;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.message-thought > button {
+  min-height: 24px;
+  padding: 2px 0;
+  font-size: inherit;
+}

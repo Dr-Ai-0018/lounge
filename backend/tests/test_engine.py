@@ -416,7 +416,10 @@ async def test_look_is_single_private_followup_with_historical_neighbours(tmp_pa
                 yield Final("found it [[look:#1]]")
 
     prompts = []
-    _, store, _, engine, _ = make(tmp_path, {"willow": Looking()})
+    config, store, _, engine, _ = make(tmp_path, {"willow": Looking()})
+    engine.config = config.model_copy(
+        update={"run_log": config.run_log.model_copy(update={"message_thoughts": True})}
+    )
     await store.add_message("alex", "historical neighbour")
     wanted = await store.add_message("alex", "historical target")
     await store.set_cursor("willow", wanted.id)
@@ -437,6 +440,11 @@ async def test_look_is_single_private_followup_with_historical_neighbours(tmp_pa
         names.append("recheck")
     names += ["look", "deliver"]
     assert [step["name"] for step in trace["steps"]] == names
+    message = await store.get_message(run["message_id"])
+    assert message.meta["run_id"] == run["id"]
+    assert message.meta["thought_ms"] == sum(
+        step["duration_ms"] for step in trace["steps"] if step["name"] != "deliver"
+    )
     store.close()
 
 

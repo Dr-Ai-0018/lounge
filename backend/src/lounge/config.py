@@ -100,6 +100,7 @@ class LimitsConfig(_Strict):
 class RunLogConfig(_Strict):
     retention_days: int = Field(30, ge=1, le=36500)
     retention_runs: int | None = Field(None, ge=1, le=2**63 - 1)
+    message_thoughts: bool = False
 
 
 class _AdapterBase(_Strict):
@@ -140,6 +141,16 @@ AdapterConfig = Annotated[
 ]
 
 
+class MemoryConfig(_Strict):
+    dir: Path
+    budget_tokens: int = Field(2750, ge=1, strict=True)
+
+
+class RhythmConfig(_Strict):
+    session: Literal["persistent", "daily"] = "persistent"
+    consolidate: bool = False
+
+
 class MemberConfig(_Strict):
     id: str = Field(pattern=MEMBER_ID_PATTERN)
     display_name: str = Field(min_length=1, max_length=64)
@@ -151,6 +162,8 @@ class MemberConfig(_Strict):
     )
     persona_file: Path | None = None
     adapter: AdapterConfig | None = None
+    memory: MemoryConfig | None = None
+    rhythm: RhythmConfig = Field(default_factory=RhythmConfig)
 
     @model_validator(mode="after")
     def _adapter_matches_kind(self) -> MemberConfig:
@@ -158,6 +171,19 @@ class MemberConfig(_Strict):
             raise ValueError(f"agent {self.id!r} needs an [members.adapter] table")
         if self.kind == "human" and (self.adapter is not None or self.persona_file is not None):
             raise ValueError(f"human {self.id!r} cannot have an adapter or persona_file")
+        if self.kind == "human" and (self.memory is not None or self.rhythm != RhythmConfig()):
+            raise ValueError("memory and rhythm are agent settings")
+        if self.rhythm.session == "daily" and self.memory is None:
+            raise ValueError("daily sessions need a [members.memory] table")
+        if self.rhythm.consolidate and (
+            self.rhythm.session != "daily" or isinstance(self.adapter, CommandAdapter)
+        ):
+            raise ValueError("consolidation needs a daily session and a session adapter")
+        if self.memory is not None and (
+            (isinstance(self.adapter, ClaudeCliAdapter) and self.adapter.allow_tools)
+            or (isinstance(self.adapter, CodexCliAdapter) and self.adapter.sandbox != "read-only")
+        ):
+            raise ValueError("memory needs Claude tools disabled or Codex read-only sandbox")
         return self
 
 
@@ -207,7 +233,7 @@ def _format_validation(exc: ValidationError) -> str:
 def load_config(path: Path | str | None = None) -> LoungeConfig:
     """Read the TOML config at `path` (or $LOUNGE_CONFIG) and validate it.
 
-    Relative paths inside the config (data_dir, persona_file) resolve against the
+    Relative paths inside the config (data_dir, persona_file, memory.dir) resolve against the
     config file's directory so the service does not depend on its working directory.
     """
     raw_path = path if path is not None else os.environ.get(CONFIG_ENV)
@@ -241,7 +267,12 @@ def _resolve_paths(config: LoungeConfig, base: Path) -> LoungeConfig:
         update: dict[str, object] = {}
         if m.persona_file:
             update["persona_file"] = resolve(m.persona_file)
+        if m.memory:
+            update["memory"] = m.memory.model_copy(update={"dir": resolve(m.memory.dir).resolve()})
         if m.adapter and m.adapter.cwd:
             update["adapter"] = m.adapter.model_copy(update={"cwd": resolve(m.adapter.cwd)})
         members.append(m.model_copy(update=update) if update else m)
+    memory_dirs = [member.memory.dir for member in members if member.memory is not None]
+    if len(memory_dirs) != len(set(memory_dirs)):
+        raise ConfigError("each member needs a separate memory directory")
     return config.model_copy(update={"server": server, "members": members})

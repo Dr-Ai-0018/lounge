@@ -10,13 +10,23 @@ import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect, status
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from fastapi import Path as PathParam
 from fastapi.staticfiles import StaticFiles
 
+from .adapters import AdapterError
 from .auth import COOKIE_NAME, SESSION_CLOSE_CODE, Auth, require_credentials, session_digest
 from .auth_http import mount_auth, origin_allowed
 from .chat import ChatError, ChatService
@@ -24,6 +34,7 @@ from .config import LoungeConfig
 from .hub import HUMAN_TYPING_TTL, Client, Hub
 from .store import Store
 from .wake.engine import WakeEngine
+from .wake.memory import MemoryError_
 
 log = logging.getLogger(__name__)
 
@@ -95,6 +106,29 @@ def create_app(config: LoungeConfig) -> FastAPI:
             media_type="application/json",
             headers=headers,
         )
+
+    @app.post("/api/members/{member_id}/consolidate")
+    async def consolidate(member_id: str, day: date, request: Request) -> dict[str, str]:
+        origin = request.headers.get("origin")
+        if (
+            not config.auth.enabled
+            or not origin
+            or not origin_allowed(origin, request.headers.get("host"))
+        ):
+            raise HTTPException(403, "room login and a same-origin request are required")
+        agent = config.member(member_id)
+        if agent is None or not agent.rhythm.consolidate:
+            raise HTTPException(404, "consolidation is disabled for this member")
+        try:
+            result = await app.state.engine.consolidate(agent, day)
+        except MemoryError_ as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except TimeoutError as exc:
+            raise HTTPException(504, "consolidation timed out") from exc
+        except (AdapterError, OSError) as exc:
+            log.exception("consolidation failed for %s", member_id)
+            raise HTTPException(502, "consolidation failed") from exc
+        return {"status": result, "day": day.isoformat()}
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:

@@ -99,5 +99,46 @@ Claude Code and Codex resume the current ID stored in the room database. The con
 `session_id` supplies the initial ID when the database has none. The engine has an
 internal fresh-session entry point that saves the new ID only after the first generation
 succeeds, keeps the previous ID for rollback, and uses the new ID for follow-ups in
-the same wake. Ordinary wakes and the room UI continue to resume the current session.
-The command adapter has no session state.
+the same wake. The default persistent mode resumes the current session. The command
+adapter has no session state.
+
+## Bedtime and the next day
+
+Once the session switch is approved, try it in a separate room using a separate
+database and a dedicated memory directory. In the chosen member's configuration set
+`[members.rhythm]` to `session = "daily"` and `consolidate = true`, and set
+`dir` under `[members.memory]`. Enable room login for the manual endpoint.
+
+1. Let the member send a message. Optionally quote it in a reply and react with an emoji
+   so the bedtime prompt has social feedback to count.
+2. In the logged-in room's browser console, call the endpoint with the member ID and
+   the date shown in the room's configured timezone:
+
+   ```js
+   await fetch('/api/members/willow/consolidate?day=YYYY-MM-DD', {
+     method: 'POST',
+   }).then(async response => [response.status, await response.json()])
+   ```
+
+3. On `ok`, check the updated Markdown and the pre-write snapshot in
+   `.backups/YYYY-MM-DD/` if anything changed. The snapshot contains exactly the
+   files that existed before writing. Lounge retains the last 14 calendar days of backups
+   and prunes older backups when consolidation reaches the file-writing stage.
+4. After the room's calendar date changes, send a message or use the member's Wake
+   button. In the first run's trace, look for `（新的一天）`, the persona and saved
+   notes, yesterday's last 20 messages and any unread messages, with the usual
+   skim notice when applicable. On later wakes that day, the same session only
+   receives the latest notification and messages.
+
+Consolidation appends `今天要睡了` and live feedback to the chosen day's current
+session. The counts include the member's own messages and other members' replies
+and currently present reactions on those messages within that day. The reply is
+private JSON of complete replacement sections. Omitted keys keep their files,
+empty strings clear their files, and `persona.md` is maintained separately.
+Consolidation leaves the chat cursor alone. It runs at most once successfully per
+member and day, skips when the member sent nothing, and has no timer. To run after
+midnight, name yesterday's date before that member's first wake of the new day.
+
+Switching the member back to `persistent` stops daily rotation and resumes the last
+stored session. To go back to the previous session itself, restore the pre-test
+database in the isolated room.

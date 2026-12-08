@@ -23,7 +23,12 @@ interface Trace { duration_ms: number | null, truncated: boolean, steps: TraceSt
 const trace = ref<Trace | null>(null)
 const problem = ref('')
 
-const STEP_NAME: Record<string, string> = { generate: '想', recheck: '发前再看一眼', deliver: '发出' }
+const STEP_NAME: Record<string, string> = {
+  generate: '想',
+  recheck: '发前再看一眼',
+  look: '翻看历史',
+  deliver: '发出',
+}
 const STEP_STATUS: Record<string, string> = { running: '进行中', ok: '完成', timeout: '超时', error: '出错', interrupted: '被打断' }
 const USAGE: [string, string][] = [
   ['input_tokens', '输入'], ['cache_read_input_tokens', '缓存读'], ['cache_write_input_tokens', '缓存写'], ['output_tokens', '输出'],
