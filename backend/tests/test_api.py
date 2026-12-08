@@ -1,9 +1,12 @@
+from datetime import UTC, datetime
+
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from lounge.api import create_app, origin_allowed
 from lounge.config import LoungeConfig
+from lounge.wake.engine import WakeEngine
 
 
 def make_config(tmp_path, page=3):
@@ -57,6 +60,10 @@ def test_snapshot_and_message_fanout(client):
         assert [m["id"] for m in snap["members"]] == ["alex", "willow"]
         assert snap["messages"] == [] and snap["has_more"] is False
         assert snap["limits"] == {"turns_per_day": 20, "turns_used_today": 0}
+        assert snap["schedule"] == {
+            "alex": {"online": True, "next_online_at": None},
+            "willow": {"online": True, "next_online_at": None},
+        }
         assert snap["agents"] == {
             "willow": {
                 "runs_today": 0,
@@ -74,6 +81,26 @@ def test_snapshot_and_message_fanout(client):
             assert ev["message"]["body"] == "hi @willow"
             assert ev["message"]["author"] == "alex"
             assert ev["message"]["meta"] == {"mentions": ["willow"]}
+
+
+def test_resting_status_and_manual_wake_rejection(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOUNGE_TOKEN", raising=False)
+    monkeypatch.setattr(WakeEngine, "_now", lambda engine: datetime(2026, 1, 6, 22, 0, tzinfo=UTC))
+    data = make_config(tmp_path).model_dump()
+    data["members"][1]["schedule"] = {"online": ["23:00-01:00"]}
+    with (
+        TestClient(create_app(LoungeConfig.model_validate(data))) as client,
+        client.websocket_connect("/ws") as ws,
+    ):
+        snap = recv_until(ws, "snapshot")
+        assert snap["schedule"]["willow"] == {
+            "online": False,
+            "next_online_at": "2026-01-06T23:00:00+00:00",
+        }
+        ws.send_json({"type": "agent.wake", "member_id": "willow"})
+        assert recv_until(ws, "error")["code"] == "rejected"
+        ws.send_json({"type": "runs.list", "member_id": "willow"})
+        assert recv_until(ws, "runs")["runs"] == []
 
 
 def test_typing_broadcast(client):

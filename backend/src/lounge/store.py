@@ -561,6 +561,19 @@ class Store:
 
         return await self._run(op)
 
+    async def recent_own_messages(
+        self, agent_id: str, after_id: int, through: int, limit: int
+    ) -> list[Message]:
+        def op(db: sqlite3.Connection) -> list[Message]:
+            rows = db.execute(
+                "SELECT * FROM messages WHERE author = ? AND id > ? AND id <= ?"
+                " ORDER BY id DESC LIMIT ?",
+                (agent_id, after_id, through, limit),
+            ).fetchall()
+            return [_row_to_message(row, {}) for row in reversed(rows)]
+
+        return await self._run(op)
+
     # -- reactions ------------------------------------------------------------
 
     async def react(
@@ -617,7 +630,13 @@ class Store:
         return await self._run(op)
 
     async def set_agent_session(
-        self, agent_id: str, session_id: str, *, fallback: str | None, day: str | None = None
+        self,
+        agent_id: str,
+        session_id: str,
+        *,
+        fallback: str | None,
+        day: str | None = None,
+        memory_through: int | None = None,
     ) -> None:
         def op(db: sqlite3.Connection) -> None:
             db.execute(
@@ -629,6 +648,8 @@ class Store:
                 " WHERE agent_sessions.current_id != excluded.current_id",
                 (agent_id, session_id, fallback if fallback != session_id else None, day),
             )
+            if memory_through is not None:
+                _set_state(db, f"idle-memory-through:{agent_id}", str(memory_through))
 
         await self._run(op)
 
@@ -644,6 +665,17 @@ class Store:
         return await self._run(op)
 
     # -- wake runs ------------------------------------------------------------
+
+    async def last_successful_wake(self, agent_id: str) -> datetime | None:
+        def op(db: sqlite3.Connection) -> datetime | None:
+            row = db.execute(
+                "SELECT finished_at FROM wake_runs WHERE agent_id = ?"
+                " AND status IN ('ok', 'pass') ORDER BY id DESC LIMIT 1",
+                (agent_id,),
+            ).fetchone()
+            return datetime.fromisoformat(row[0]) if row and row[0] else None
+
+        return await self._run(op)
 
     async def start_run(self, agent_id: str, trigger: str, day: str) -> int:
         def op(db: sqlite3.Connection) -> int:
@@ -811,11 +843,12 @@ class Store:
         return await self._run(op)
 
     async def set_state(self, key: str, value: str) -> None:
-        def op(db: sqlite3.Connection) -> None:
-            db.execute(
-                "INSERT INTO room_state (key, value) VALUES (?, ?)"
-                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (key, value),
-            )
+        await self._run(lambda db: _set_state(db, key, value))
 
-        await self._run(op)
+
+def _set_state(db: sqlite3.Connection, key: str, value: str) -> None:
+    db.execute(
+        "INSERT INTO room_state (key, value) VALUES (?, ?)"
+        " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )

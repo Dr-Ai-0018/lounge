@@ -17,34 +17,26 @@ Rules (see guide/agents.md for the user-facing version):
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from asyncio import sleep
 from collections.abc import Coroutine
 from dataclasses import asdict, dataclass, field, replace
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from random import uniform
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from ..adapters import Adapter, AdapterError, CliEvent, Delta, Final, SessionAdapter, build_adapter
 from ..chat import ChatError, ChatService
-from ..config import LoungeConfig, MemberConfig
+from ..config import SKIM_RECENT_MESSAGES, LoungeConfig, MemberConfig
 from ..hub import Hub
 from ..store import Message, Store, UnreadBatch
 from .bubbles import split_bubbles
-from .memory import (
-    MemoryError_,
-    memory_packet,
-    parse_update,
-    publish_memory,
-    read_memory,
-    validate_memory,
-)
+from .memory import MemoryError_
 from .prompt import (
     SEND_MARKER,
     MarkerFilter,
-    build_bedtime_prompt,
-    build_day_context,
     build_look_prompt,
     build_prompt,
     build_recheck_prompt,
@@ -52,6 +44,8 @@ from .prompt import (
     parse_reactions,
     parse_reply,
 )
+from .rhythm import MemorySnapshot, SessionMemory, read_persona
+from .schedule import DailySchedule
 from .trace import RunTrace, TraceStep
 
 log = logging.getLogger(__name__)
@@ -61,6 +55,17 @@ QUIET_KEY = "quiet"
 HUMAN = "human"
 AGENT = "agent"
 MANUAL = "manual"
+
+
+def _split_memory_reply(text: str) -> tuple[str, str] | None:
+    text = text.lstrip()
+    if not text.startswith("{"):
+        return None
+    try:
+        _, end = json.JSONDecoder().raw_decode(text)
+    except (ValueError, RecursionError):
+        return None
+    return text[:end], text[end:]
 
 
 @dataclass
@@ -82,6 +87,7 @@ class _ActiveRun:
     new_session: bool = False
     session_id: str | None = None
     day: str | None = None
+    idle_minutes: int | None = None
 
     def interrupt(self, reason: str) -> None:
         if self.interruption is None:
@@ -123,17 +129,26 @@ class WakeEngine:
         self._pending: dict[str, _PendingWake] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._active: dict[str, _ActiveRun] = {}
+        self._memory = SessionMemory(config, store)
         self._session_locks = {agent.id: asyncio.Lock() for agent in config.agents}
         self._consolidations: set[asyncio.Task[str]] = set()
         self._schedule_lock = asyncio.Lock()
         self._closing = False
         self._quiet = False
         self._tz = ZoneInfo(config.limits.timezone)
+        self._schedules = {
+            agent.id: DailySchedule(agent.schedule.online)
+            for agent in config.agents
+            if agent.schedule.online is not None
+        }
+        self._schedule_task: asyncio.Task[None] | None = None
 
     # -- public ---------------------------------------------------------------
 
     async def load_room_state(self) -> None:
         self._quiet = await self.store.get_state(QUIET_KEY, "0") == "1"
+        if self._schedules:
+            self._schedule_task = asyncio.create_task(self._watch_schedules(), name="schedules")
 
     def room_view(self) -> dict[str, Any]:
         return {**self.config.room.model_dump(), "quiet": self._quiet}
@@ -152,24 +167,31 @@ class WakeEngine:
                     if run.sending:
                         run.interrupt("room muted")
             self.hub.broadcast({"type": "room.updated", "room": self.room_view()})
+            if not quiet:
+                await self._release_deferred(self._now())
 
     async def stats_snapshot(self) -> dict[str, Any]:
         day = self._today()
         return {
             "limits": await self._limits_view(day),
             "agents": {a.id: await self.store.agent_stats(a.id, day) for a in self.config.agents},
+            "schedule": self.schedule_view(self._now()),
         }
 
     async def wake(self, agent_id: str, *, new_session: bool = False) -> None:
         if new_session and not isinstance(self.adapters.get(agent_id), SessionAdapter):
             raise AdapterError("this adapter does not support sessions")
         async with self._schedule_lock:
+            if not self._online(agent_id, self._now()):
+                raise AdapterError("this member is resting")
             await self.store.set_state(ROUND_KEY, "1")
             self._schedule(agent_id, MANUAL, new_session=new_session)
 
     async def stop(self, agent_id: str) -> None:
         async with self._schedule_lock:
             self._drop_pending(agent_id)
+            if agent_id in self._schedules:
+                await self.store.set_state(f"deferred:{agent_id}", "")
             if run := self._active.get(agent_id):
                 run.interrupt("stopped")
 
@@ -178,12 +200,15 @@ class WakeEngine:
         if author is None:
             return
         async with self._schedule_lock:
-            if self._quiet or self._closing:
+            if self._closing:
                 return
             if author.kind == HUMAN:
-                await self.store.set_state(ROUND_KEY, "1")
+                if not self._quiet:
+                    await self.store.set_state(ROUND_KEY, "1")
                 for agent_id in self._targets(message, exclude=None):
-                    self._schedule(agent_id, HUMAN)
+                    await self._offer(agent_id, HUMAN)
+                return
+            if self._quiet:
                 return
 
             # Runs that overlapped quiet stay quiet even when they finish after unmuting.
@@ -197,10 +222,13 @@ class WakeEngine:
                 for agent_id, pending in list(self._pending.items()):
                     if pending.trigger == AGENT:
                         self._drop_pending(agent_id)
+                for agent_id in self._schedules:
+                    if await self.store.get_state(f"deferred:{agent_id}") == AGENT:
+                        await self.store.set_state(f"deferred:{agent_id}", "")
                 return
             if await self.round_open():
                 for agent_id in self._targets(message, exclude=author.id):
-                    self._schedule(agent_id, AGENT)
+                    await self._offer(agent_id, AGENT)
 
     async def round_open(self) -> bool:
         return await self.store.get_state(ROUND_KEY, "1") == "1"
@@ -218,6 +246,9 @@ class WakeEngine:
             for run in self._active.values():
                 run.interrupt("lounge shut down")
         await self.idle()
+        if self._schedule_task is not None:
+            self._schedule_task.cancel()
+            await asyncio.gather(self._schedule_task, return_exceptions=True)
         await asyncio.gather(*self._consolidations, return_exceptions=True)
 
     async def consolidate(self, agent: MemberConfig, day: date) -> str:
@@ -226,6 +257,8 @@ class WakeEngine:
         today = date.fromisoformat(self._today())
         if day not in (today, today - timedelta(days=1)):
             raise MemoryError_("choose today or yesterday in the room timezone")
+        if agent.rhythm.session == "idle" and day != today:
+            raise MemoryError_("choose today to consolidate the current idle session")
         task = asyncio.create_task(self._consolidate(agent, day), name=f"consolidate:{agent.id}")
         self._consolidations.add(task)
         task.add_done_callback(self._consolidation_done)
@@ -239,47 +272,73 @@ class WakeEngine:
 
     async def _consolidate(self, agent: MemberConfig, day: date) -> str:
         async with self._session_locks[agent.id]:
-            day_str = day.isoformat()
-            feedback = await self.store.social_feedback(
-                agent.id, self._midnight(day), self._midnight(day + timedelta(days=1))
-            )
-            if not feedback.sent:
-                return "no_chat"
-            state_key = f"consolidated:{agent.id}:{day_str}"
-            if await self.store.get_state(state_key) is not None:
-                return "already_done"
-            session = await self.store.dated_agent_session(agent.id)
-            if session is None or session[1] != day_str:
-                raise MemoryError_("the requested day's session is no longer current")
             adapter = self.adapters[agent.id]
-            assert isinstance(adapter, SessionAdapter) and agent.adapter and agent.memory
-            original = await asyncio.to_thread(read_memory, agent.memory)
-            fallback = self._memory_persona(agent, original)
-            sections = {"persona": fallback} | original
-            validate_memory(agent.memory, sections)
-            editable_packet = memory_packet(
-                {name: value for name, value in original.items() if name != "persona"}
-            )
-            prompt = build_bedtime_prompt(
-                day_str, feedback, editable_packet, agent.memory.budget_tokens
-            )
-            final = None
-            async with asyncio.timeout(agent.adapter.timeout_seconds):
-                async for event in adapter.run_session(prompt, session[0]):
-                    if isinstance(event, Final):
-                        final = event
-            if final is None or (final.session_id and final.session_id != session[0]):
-                raise AdapterError("adapter did not finish in the selected session")
-            if final.cost_is_cumulative and final.cost_usd is not None:
-                await self.store.claude_cost_delta(session[0], final.cost_usd)
-            updates = parse_update(final.text)
-            await asyncio.to_thread(
-                publish_memory, agent.memory, day, original, updates, fallback_persona=fallback
-            )
-            await self.store.set_state(state_key, "1")
-            return "ok"
+            assert isinstance(adapter, SessionAdapter)
+            return await self._memory.consolidate(agent, day, adapter)
 
     # -- scheduling -----------------------------------------------------------
+
+    def _now(self) -> datetime:
+        return datetime.now(self._tz)
+
+    def _online(self, agent_id: str, now: datetime) -> bool:
+        schedule = self._schedules.get(agent_id)
+        return schedule is None or schedule.online(now)
+
+    def schedule_view(self, now: datetime) -> dict[str, dict[str, bool | str | None]]:
+        result = {}
+        for member in self.config.members:
+            online = self._online(member.id, now)
+            result[member.id] = {
+                "online": online,
+                "next_online_at": (
+                    None if online else self._schedules[member.id].next_online(now).isoformat()
+                ),
+            }
+        return result
+
+    async def _offer(self, agent_id: str, trigger: str) -> None:
+        if not self._online(agent_id, self._now()):
+            await self._defer(agent_id, trigger)
+        elif not self._quiet:
+            self._schedule(agent_id, trigger)
+
+    async def _defer(self, agent_id: str, trigger: str) -> None:
+        key = f"deferred:{agent_id}"
+        if trigger == HUMAN or await self.store.get_state(key) != HUMAN:
+            await self.store.set_state(key, trigger)
+
+    async def _release_deferred(self, now: datetime) -> None:
+        if self._quiet or self._closing:
+            return
+        for agent_id in self._schedules:
+            if not self._online(agent_id, now):
+                continue
+            trigger = await self.store.get_state(f"deferred:{agent_id}")
+            if trigger == HUMAN:
+                self._schedule(agent_id, HUMAN)
+            elif trigger == AGENT and await self.round_open():
+                used = await self.store.agent_turns_on(now.date().isoformat())
+                if used < self.config.limits.agent_turns_per_day:
+                    self._schedule(agent_id, AGENT)
+
+    async def _watch_schedules(self) -> None:
+        previous = None
+        while not self._closing:
+            now = self._now()
+            online = tuple(self._online(agent_id, now) for agent_id in self._schedules)
+            if previous is not None and online != previous:
+                self.hub.broadcast(
+                    {"type": "schedule.updated", "schedule": self.schedule_view(now)}
+                )
+            previous = online
+            async with self._schedule_lock:
+                try:
+                    await self._release_deferred(now)
+                except Exception:  # noqa: BLE001 - try again on the next clock tick
+                    log.exception("could not check scheduled wake-ups")
+            now = self._now()
+            await sleep(60 - now.second - now.microsecond / 1_000_000)
 
     def _targets(self, message: Message, exclude: str | None) -> list[str]:
         agents = [a.id for a in self.config.agents if a.id != exclude]
@@ -325,10 +384,7 @@ class WakeEngine:
     # -- one wake-up ----------------------------------------------------------
 
     def _today(self) -> str:
-        return datetime.now(self._tz).date().isoformat()
-
-    def _midnight(self, day: date) -> str:
-        return datetime.combine(day, time.min, self._tz).isoformat()
+        return self._now().date().isoformat()
 
     async def _limits_view(self, day: str) -> dict[str, int]:
         return {
@@ -336,22 +392,26 @@ class WakeEngine:
             "turns_used_today": await self.store.agent_turns_on(day, include_running=False),
         }
 
-    async def _unread(self, agent_id: str, after_id: int | None) -> UnreadBatch:
+    async def _unread(
+        self, agent_id: str, after_id: int | None, *, first_page: int | None = None
+    ) -> UnreadBatch:
         return await self.store.unread_batch(
             agent_id,
             after_id,
             limit=self.config.limits.unread_message_limit,
-            first_page=self.config.limits.history_page_size,
+            first_page=first_page or self.config.limits.history_page_size,
         )
 
-    async def _batch(self, agent_id: str, manual: bool) -> UnreadBatch:
-        cursor = await self.store.get_cursor(agent_id)
-        batch = await self._unread(agent_id, cursor)
+    async def _batch(self, agent: MemberConfig, manual: bool) -> UnreadBatch:
+        cursor = await self.store.get_cursor(agent.id)
+        page = self.config.limits.history_page_size
+        if agent.rhythm.session == "idle":
+            page = max(page, SKIM_RECENT_MESSAGES)
+        batch = await self._unread(agent.id, cursor, first_page=page)
         if manual and not batch.messages and cursor is not None:
             # Only revisit already-seen history; messages arriving now belong to the next batch.
-            page = self.config.limits.history_page_size
             recent = await self.store.messages_before(cursor + 1, page)
-            return replace(batch, messages=[m for m in recent if m.author != agent_id])
+            return replace(batch, messages=[m for m in recent if m.author != agent.id])
         return batch
 
     async def _wake(self, agent: MemberConfig, pending: _PendingWake) -> None:
@@ -374,9 +434,19 @@ class WakeEngine:
             if pending.delay is not None and not pending.delay.cancelled():
                 pending.delay.result()
             queued = pending.trigger
+            if not self._online(agent.id, self._now()):
+                if queued != MANUAL:
+                    await self._defer(agent.id, queued)
+                return
+            deferred_key = f"deferred:{agent.id}" if agent.id in self._schedules else None
+            deferred = await self.store.get_state(deferred_key) if deferred_key else None
+            if queued == AGENT and deferred == HUMAN:
+                queued = HUMAN
             revisit = queued == MANUAL and agent.rhythm.session != "daily"
-            batch = await self._batch(agent.id, manual=revisit)
+            batch = await self._batch(agent, manual=revisit)
             if not batch.messages and queued != MANUAL:
+                if deferred and deferred_key:
+                    await self.store.set_state(deferred_key, "")
                 return
             day = self._today()
             trigger = HUMAN if queued == MANUAL else queued
@@ -389,7 +459,11 @@ class WakeEngine:
                     log.info("daily agent turn limit (%d) reached; not waking %s", cap, agent.id)
                     return
                 turns_left = cap - used - 1
+            elif deferred == HUMAN:
+                await self.store.set_state(ROUND_KEY, "1")
             run_id = await self.store.start_run(agent.id, trigger, day)
+            if deferred and deferred_key:
+                await self.store.set_state(deferred_key, "")
             self._active[agent.id] = _ActiveRun(
                 quiet=self._quiet, new_session=pending.new_session, day=day
             )
@@ -417,11 +491,25 @@ class WakeEngine:
             deadline = asyncio.get_running_loop().time() + timeout
             previous = await self._load_session(agent, run)
             initial_notice = self._record_skim(run, "generate", batch)
-            prompt = await self._wake_prompt(
-                agent, run, messages, turns_left, skim_notice=initial_notice
+            memory = None
+            if run.new_session and agent.rhythm.session == "idle":
+                prompt, memory = await self._memory.idle_prompt(
+                    agent, run.idle_minutes, batch, turns_left, initial_notice
+                )
+            else:
+                prompt = await self._wake_prompt(
+                    agent, run, messages, turns_left, skim_notice=initial_notice
+                )
+            final = await self._generate(
+                agent,
+                run_id,
+                run,
+                "generate",
+                prompt,
+                deadline,
+                private_memory=memory is not None,
             )
-            final = await self._generate(agent, run_id, run, "generate", prompt, deadline)
-            await self._commit_session(agent.id, run, final, previous)
+            final = await self._commit_session(agent, run, final, previous, batch.through, memory)
             seen = batch.through
             draft = await self._resolve_look(agent, run_id, final.text, prompt, seen, deadline)
             incoming = await self._unread(agent.id, batch.through or 0)
@@ -502,6 +590,16 @@ class WakeEngine:
         if agent.rhythm.session == "daily":
             dated = await self.store.dated_agent_session(agent.id)
             run.new_session |= dated != (previous, run.day)
+        elif agent.rhythm.session == "idle":
+            assert agent.rhythm.idle_rotate_minutes is not None
+            last = await self.store.last_successful_wake(agent.id)
+            if last is not None:
+                elapsed = (self._now().astimezone(UTC) - last).total_seconds()
+                run.idle_minutes = max(0, int(elapsed // 60))
+                run.new_session |= elapsed > agent.rhythm.idle_rotate_minutes * 60
+            else:
+                run.new_session = True
+            run.new_session |= previous is None
         if not run.new_session:
             if previous is None:
                 raise AdapterError("no current session; an initial session ID is required")
@@ -509,18 +607,49 @@ class WakeEngine:
         return previous
 
     async def _commit_session(
-        self, agent_id: str, run: _ActiveRun, final: Final, previous: str | None
-    ) -> None:
-        if not isinstance(self.adapters[agent_id], SessionAdapter):
-            return
+        self,
+        agent: MemberConfig,
+        run: _ActiveRun,
+        final: Final,
+        previous: str | None,
+        through: int | None,
+        memory: MemorySnapshot | None,
+    ) -> Final:
+        if not isinstance(self.adapters[agent.id], SessionAdapter):
+            return final
         session_id = final.session_id if run.new_session else run.session_id
         if not session_id or (run.new_session and session_id == previous):
             raise AdapterError("adapter did not return a new session ID")
         run.check_interruption()
-        member = self.config.member(agent_id)
-        day = run.day if member is not None and member.rhythm.session == "daily" else None
-        await self.store.set_agent_session(agent_id, session_id, fallback=previous, day=day)
+        memory_through = None
+        if run.new_session and agent.rhythm.session == "idle":
+            memory_through = through or 0
+        if memory is not None:
+            assert agent.memory and run.day
+            parts = _split_memory_reply(final.text)
+            if parts is None:
+                raise MemoryError_("expected a leading JSON memory object")
+            notes, draft = parts
+            if not draft.strip():
+                raise MemoryError_("expected a memory update followed by a chat reply")
+            try:
+                with run.trace.step("memory"):
+                    await memory.publish(agent.memory, date.fromisoformat(run.day), notes)
+            except MemoryError_ as exc:
+                log.warning(
+                    "memory update for %s rejected: %s", agent.id, run.trace.error_text(str(exc))
+                )
+                memory_through = None
+            final = replace(final, text=draft.strip())
+        await self.store.set_agent_session(
+            agent.id,
+            session_id,
+            fallback=previous,
+            day=run.day if agent.rhythm.session == "daily" else None,
+            memory_through=memory_through,
+        )
         run.session_id = session_id
+        return final
 
     async def _resolve_look(
         self,
@@ -629,13 +758,19 @@ class WakeEngine:
         name: str,
         prompt: str,
         deadline: float,
+        *,
+        private_memory: bool = False,
     ) -> Final:
         self.hub.set_activity(agent.id, "thinking")
         with run.trace.step(name, prompt) as step:
             await self.store.save_run_trace(run_id, run.trace.dump())
             run.check_interruption()
             try:
-                final = await run.wait_for(self._stream(agent.id, run, prompt, deadline, step))
+                final = await run.wait_for(
+                    self._stream(
+                        agent.id, run, prompt, deadline, step, private_memory=private_memory
+                    )
+                )
                 if final.cost_is_cumulative:
                     step.cumulative_cost_usd = final.cost_usd
                 else:
@@ -653,11 +788,19 @@ class WakeEngine:
                     run.cost_usd = round((run.cost_usd or 0) + cost, 6)
 
     async def _stream(
-        self, agent_id: str, run: _ActiveRun, prompt: str, deadline: float, step: TraceStep
+        self,
+        agent_id: str,
+        run: _ActiveRun,
+        prompt: str,
+        deadline: float,
+        step: TraceStep,
+        *,
+        private_memory: bool,
     ) -> Final:
         final = None
         markers = MarkerFilter()
         started = False
+        memory_prefix = "" if private_memory else None
         adapter = self.adapters[agent_id]
         events = (
             adapter.run_session(prompt, run.session_id)
@@ -667,7 +810,14 @@ class WakeEngine:
         async with asyncio.timeout_at(deadline):
             async for event in events:
                 if isinstance(event, Delta):
-                    if not started and markers.feed(event.text).strip():
+                    text = event.text
+                    if memory_prefix is not None:
+                        memory_prefix += text
+                        if "}" not in text or (parts := _split_memory_reply(memory_prefix)) is None:
+                            continue
+                        _, text = parts
+                        memory_prefix = None
+                    if not started and markers.feed(text).strip():
                         started = True
                         self.hub.set_activity(agent_id, "typing")
                 elif isinstance(event, CliEvent):
@@ -689,20 +839,6 @@ class WakeEngine:
             event["reason"] = reason
         self.hub.broadcast(event)
 
-    def _read_persona(self, agent: MemberConfig) -> str | None:
-        if agent.persona_file is None:
-            return None
-        try:
-            return agent.persona_file.read_text(encoding="utf-8")
-        except OSError as exc:
-            log.warning("cannot read persona for %s: %s", agent.id, exc)
-            return None
-
-    def _memory_persona(self, agent: MemberConfig, sections: dict[str, str]) -> str:
-        if "persona" in sections:
-            return sections["persona"]
-        return self._read_persona(agent) or f"我是{agent.display_name}。"
-
     async def _wake_prompt(
         self,
         agent: MemberConfig,
@@ -714,20 +850,15 @@ class WakeEngine:
     ) -> str:
         first = None
         session_adapter = isinstance(self.adapters[agent.id], SessionAdapter)
-        continuing = agent.rhythm.session == "daily" and session_adapter and not run.new_session
+        continuing = (
+            agent.rhythm.session in ("daily", "idle") and session_adapter and not run.new_session
+        )
         if agent.memory is not None and (run.new_session or not session_adapter):
             assert run.day is not None
-            today = date.fromisoformat(run.day)
-            yesterday = await self.store.messages_in_day(
-                self._midnight(today - timedelta(days=1)), self._midnight(today), 20
-            )
-            sections = await asyncio.to_thread(read_memory, agent.memory)
-            sections.setdefault("persona", self._memory_persona(agent, sections))
-            validate_memory(agent.memory, sections)
-            first = build_day_context(self.config, memory_packet(sections), yesterday)
+            first, yesterday = await self._memory.daily_context(agent, date.fromisoformat(run.day))
             recap_ids = {message.id for message in yesterday}
             messages = [message for message in messages if message.id not in recap_ids]
-        persona = self._read_persona(agent) if not continuing and first is None else None
+        persona = read_persona(agent) if not continuing and first is None else None
         return build_prompt(
             self.config,
             agent,

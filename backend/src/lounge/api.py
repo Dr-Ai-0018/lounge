@@ -258,7 +258,10 @@ def create_app(config: LoungeConfig) -> FastAPI:
             if kind == "agent.stop":
                 await engine.stop(member_id)
             elif kind == "agent.wake":
-                await engine.wake(member_id)
+                try:
+                    await engine.wake(member_id)
+                except AdapterError as exc:
+                    send_error(client, "rejected", str(exc))
             else:
                 runs = await store.recent_runs(member_id, 10)
                 client.push({"type": "runs", "member_id": member_id, "runs": runs})
