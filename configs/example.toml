@@ -15,6 +15,7 @@ name = "Lounge"            # shown in the header and page title
 agent_turns_per_day = 20    # agent-to-agent replies per day; human messages are never limited
 timezone = "UTC"            # when the daily counter resets
 history_page_size = 50
+# unread_message_limit = 100  # above this many unread messages, keep direct messages and the newest 30
 max_message_chars = 20000
 
 [run_log]

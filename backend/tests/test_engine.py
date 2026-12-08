@@ -4,7 +4,7 @@ import pytest
 
 from lounge.adapters import AdapterError, CliEvent, Delta, Final
 from lounge.chat import ChatService
-from lounge.config import LoungeConfig
+from lounge.config import CodexCliAdapter, LoungeConfig
 from lounge.hub import Hub
 from lounge.store import Store
 from lounge.wake import engine as wake_module
@@ -54,7 +54,7 @@ class Scripted:
         yield Final(text, cost_usd=0.01)
 
 
-def make(tmp_path, adapters, turns=20, extra_agents=(), wake_delay=(0, 0)):
+def make(tmp_path, adapters, turns=20, extra_agents=(), wake_delay=(0, 0), **limit_overrides):
     members = [{"id": "alex", "display_name": "Alex", "kind": "human"}]
     for aid in ["willow", "rowan", *extra_agents]:
         members.append(
@@ -65,7 +65,7 @@ def make(tmp_path, adapters, turns=20, extra_agents=(), wake_delay=(0, 0)):
                 "adapter": {"type": "command", "argv": ["true"], "timeout_seconds": 5},
             }
         )
-    limits = {"agent_turns_per_day": turns}
+    limits = {"agent_turns_per_day": turns, **limit_overrides}
     if wake_delay is not None:
         limits["wake_delay_seconds"] = wake_delay
     config = LoungeConfig.model_validate(
@@ -317,7 +317,7 @@ async def test_messages_arriving_during_recheck_wait_for_the_next_run(tmp_path):
 
 
 @pytest.mark.parametrize("stop", [False, True])
-async def test_failed_or_stopped_recheck_keeps_reviewed_messages_read(tmp_path, stop):
+async def test_failed_or_stopped_recheck_leaves_reviewed_messages_unread(tmp_path, stop):
     started = asyncio.Queue()
 
     class RecheckFails:
@@ -330,9 +330,9 @@ async def test_failed_or_stopped_recheck_keeps_reviewed_messages_read(tmp_path, 
             yield Final("draft")
 
     _, store, chat, engine, _ = make(tmp_path, {"willow": RecheckFails()})
-    await chat.post("alex", "initial @willow")
+    first = await chat.post("alex", "initial @willow")
     initial = await asyncio.wait_for(started.get(), 1)
-    reviewed = await chat.post("alex", "reviewed @willow")
+    reviewed = await store.add_message("alex", "reviewed @willow")
     initial.set()
     recheck = await asyncio.wait_for(started.get(), 1)
     if stop:
@@ -340,7 +340,7 @@ async def test_failed_or_stopped_recheck_keeps_reviewed_messages_read(tmp_path, 
     else:
         recheck.set()
     await asyncio.wait_for(engine.idle(), 1)
-    assert await store.get_cursor("willow") == reviewed.id
+    assert await store.get_cursor("willow") == first.id
     assert await store.messages_after(reviewed.id) == []
     (run,) = await store.recent_runs("willow", 10)
     assert run["status"] == ("stopped" if stop else "error")
@@ -348,7 +348,144 @@ async def test_failed_or_stopped_recheck_keeps_reviewed_messages_read(tmp_path, 
     assert [step["name"] for step in trace["steps"]] == ["generate", "recheck"]
     assert trace["steps"][1]["status"] == ("interrupted" if stop else "error")
     assert trace["steps"][1]["error"] == (None if stop else "recheck failed")
+    replacement = Scripted(always("[[pass]]"))
+    engine.adapters["willow"] = replacement
+    await engine.wake("willow")
+    await engine.idle()
+    assert "reviewed @willow" in replacement.prompts[0]
+    assert "initial @willow" not in replacement.prompts[0]
+    assert await store.get_cursor("willow") == reviewed.id
     store.close()
+
+
+async def test_initial_and_recheck_skim_keep_direct_messages_and_report_gaps(tmp_path):
+    willow = Scripted(lambda prompt, n: "draft" if n == 1 else "[[send]]", gate=asyncio.Event())
+    _, store, _, engine, _ = make(tmp_path, {"willow": willow}, unread_message_limit=30)
+    parent = await store.add_message("willow", "my earlier bubble")
+
+    async def fill(prefix):
+        first = await store.add_message("alex", f"{prefix} older one")
+        await store.add_message("alex", f"{prefix} tagged", meta={"mentions": ["willow"]})
+        await store.add_message("alex", f"{prefix} reply", reply_to=parent.id)
+        last = await store.add_message("alex", f"{prefix} older two")
+        for index in range(30):
+            latest = await store.add_message("alex", f"{prefix} latest {index}")
+        return first.id, last.id, latest.id
+
+    start = await fill("initial")
+    await engine.wake("willow")
+    await asyncio.wait_for(willow.started.wait(), 1)
+    end = await fill("incoming")
+    willow.gate.set()
+    await engine.idle()
+
+    batches = zip(("initial", "incoming"), (start, end), willow.prompts, strict=True)
+    for prefix, bounds, prompt in batches:
+        first, last, _ = bounds
+        assert f"中间还有 2 条没细看（#{first}–#{last}）" in prompt
+        kept = ("tagged", "reply", "latest 0", "latest 29")
+        assert all(f"{prefix} {part}" in prompt for part in kept)
+        assert f"{prefix} older" not in prompt and "my earlier bubble" not in prompt
+    assert await store.get_cursor("willow") == end[-1]
+    (run,) = await store.recent_runs("willow", 10)
+    trace = await store.run_trace(run["id"])
+    assert trace["skipped"] == {
+        "generate": {"count": 2, "first_id": start[0], "last_id": start[1]},
+        "recheck": {"count": 2, "first_id": end[0], "last_id": end[1]},
+    }
+    assert trace["look"] is None
+    store.close()
+
+
+@pytest.mark.parametrize("at_recheck", [False, True])
+async def test_look_is_single_private_followup_with_historical_neighbours(tmp_path, at_recheck):
+    class Looking:
+        async def run(self, prompt):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                if at_recheck:
+                    await store.add_message("alex", "new for recheck")
+                    yield Final("draft")
+                else:
+                    yield Final(f"[[look:#{wanted.id}]]")
+            elif at_recheck and len(prompts) == 2:
+                yield Final(f"[[look:#{wanted.id}]]")
+            else:
+                if at_recheck:
+                    await store.add_message("alex", "arrived during look")
+                yield Final("found it [[look:#1]]")
+
+    prompts = []
+    _, store, _, engine, _ = make(tmp_path, {"willow": Looking()})
+    await store.add_message("alex", "historical neighbour")
+    wanted = await store.add_message("alex", "historical target")
+    await store.set_cursor("willow", wanted.id)
+    unread = await store.add_message("alex", "new unread")
+    await engine.wake("willow")
+    await engine.idle()
+
+    assert "historical target" not in prompts[0]
+    assert all(word in prompts[-1] for word in ["historical target", "historical neighbour"])
+    assert await store.get_cursor("willow") == unread.id + int(at_recheck)
+    assert [body for author, body in await bodies(store) if author == "willow"] == ["found it"]
+    (run,) = await store.recent_runs("willow", 10)
+    trace = await store.run_trace(run["id"])
+    assert trace["skipped"] == {}
+    assert trace["look"] == {"message_id": wanted.id, "found": True}
+    names = ["generate"]
+    if at_recheck:
+        names.append("recheck")
+    names += ["look", "deliver"]
+    assert [step["name"] for step in trace["steps"]] == names
+    store.close()
+
+
+async def test_new_session_switches_after_success_and_pins_followups(tmp_path):
+    calls = []
+
+    class Stateful:
+        async def run(self, prompt):
+            raise AssertionError("expected session-aware invocation")
+            yield
+
+        async def run_session(self, prompt, session_id):
+            calls.append(session_id)
+            if len(calls) == 1:
+                yield Final("[[pass]]", session_id="old")
+            elif len(calls) == 2:
+                raise AdapterError("first attempt failed")
+            elif len(calls) == 3:
+                await store.add_message("alex", "new while typing")
+                yield Final("draft", session_id="new")
+            else:
+                assert await store.agent_session("willow") == ("new", "old")
+                yield Final("[[pass]]", session_id="new")
+
+    config, store, _, engine, _ = make(tmp_path, {"willow": Stateful()})
+    cli = CodexCliAdapter(type="codex_cli", session_id="old")
+    members = [
+        member.model_copy(update={"adapter": cli}) if member.id == "willow" else member
+        for member in config.members
+    ]
+    engine.config = config.model_copy(update={"members": members})
+    await engine.wake("willow")
+    await engine.idle()
+    assert await store.agent_session("willow") == ("old", None)
+    await engine.wake("willow", new_session=True)
+    await engine.idle()
+    assert await store.agent_session("willow") == ("old", None)
+    await engine.wake("willow", new_session=True)
+    await engine.idle()
+    await engine.wake("willow")
+    await engine.idle()
+    assert calls == ["old", None, None, "new", "new"]
+    data_dir = engine.config.server.data_dir
+    store.close()
+    reopened = Store(data_dir)
+    assert await reopened.agent_session("willow") == ("new", "old")
+    await reopened.set_agent_session("willow", "old", fallback=None)
+    assert await reopened.agent_session("willow") == ("old", "new")
+    reopened.close()
 
 
 def test_split_bubbles_preserves_code_keeps_ellipses_and_merges_overflow():
@@ -575,6 +712,7 @@ async def test_cumulative_cost_becomes_per_run_delta(tmp_path):
         (["[[", "pa", "ss]]"], ""),
         (["  \n", "[[pass]]", "\n"], "  \n\n"),
         (["good", "night [[e", "nd]]"], "goodnight "),
+        (["[[l", "ook:#", "42]]"], ""),
         (["a [b] c"], "a [b] c"),
         (["x [[", "y"], "x [[y"),
         (["ends with ["], "ends with "),

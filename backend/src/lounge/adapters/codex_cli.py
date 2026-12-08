@@ -1,4 +1,4 @@
-"""Wake a Codex session with `codex exec resume`.
+"""Open or resume a Codex session with `codex exec`.
 
 The final reply is read from the `-o/--output-last-message` file, which does not depend on
 the JSON event schema. `--json` events supply the trace, usage, early text and errors.
@@ -17,23 +17,23 @@ from .base import AdapterError, AdapterEvent, CliEvent, Delta, Final, token_usag
 from .subprocess_util import Process
 
 
-def build_argv(config: CodexCliConfig, output_file: Path) -> list[str]:
+def build_argv(config: CodexCliConfig, output_file: Path, session_id: str | None) -> list[str]:
     argv = [config.executable, "exec"]
     if config.profile:
         argv += ["-p", config.profile]
+    argv += ["-s", config.sandbox]
+    if session_id is not None:
+        argv.append("resume")
     argv += [
-        "-s",
-        config.sandbox,
-        "resume",
         "--skip-git-repo-check",
         "--json",
         "-o",
         str(output_file),
         *config.extra_args,
-        config.session_id,
-        "-",
     ]
-    return argv
+    if session_id is not None:
+        argv.append(session_id)
+    return [*argv, "-"]
 
 
 def _event_text(event: dict[str, Any]) -> tuple[str | None, str | None]:
@@ -54,12 +54,17 @@ class CodexCliAdapter:
     def __init__(self, config: CodexCliConfig) -> None:
         self.config = config
 
-    async def run(self, prompt: str) -> AsyncIterator[AdapterEvent]:
+    def run(self, prompt: str) -> AsyncIterator[AdapterEvent]:
+        return self.run_session(prompt, self.config.session_id)
+
+    async def run_session(self, prompt: str, session_id: str | None) -> AsyncIterator[AdapterEvent]:
         errors: list[str] = []
+        thread_id = None
+        completed = False
         cwd = str(self.config.cwd) if self.config.cwd else None
         with tempfile.TemporaryDirectory(prefix="lounge-codex-") as tmp:
             out = Path(tmp) / "reply.txt"
-            argv = build_argv(self.config, out)
+            argv = build_argv(self.config, out, session_id)
             try:
                 async with Process(argv, prompt, cwd=cwd) as proc:
                     async for line in proc.lines():
@@ -70,7 +75,15 @@ class CodexCliAdapter:
                         if not isinstance(event, dict):
                             continue
                         usage = None
-                        if event.get("type") == "turn.completed":
+                        kind = event.get("type")
+                        if (
+                            kind == "thread.started"
+                            and isinstance(value := event.get("thread_id"), str)
+                            and value.strip()
+                        ):
+                            thread_id = value
+                        if kind == "turn.completed":
+                            completed = True
                             usage = token_usage(
                                 event.get("usage"),
                                 input_tokens="input_tokens",
@@ -89,7 +102,9 @@ class CodexCliAdapter:
                 raise AdapterError(f"could not start {self.config.executable!r}: {exc}") from exc
             reply = out.read_text(encoding="utf-8") if out.exists() else ""
 
-        if code != 0 or not reply.strip():
+        if code != 0 or not reply.strip() or (session_id is None and not completed):
             detail = "; ".join(errors) or err.strip() or "empty reply"
             raise AdapterError(f"codex exited with {code}: {detail}")
-        yield Final(reply.strip())
+        if session_id is None and thread_id is None:
+            raise AdapterError("codex did not report the new thread ID")
+        yield Final(reply.strip(), session_id=thread_id or session_id)

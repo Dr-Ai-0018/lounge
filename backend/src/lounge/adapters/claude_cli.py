@@ -1,4 +1,4 @@
-"""Wake a Claude Code session with `claude -p --resume`, streaming the reply.
+"""Open or resume a Claude Code session with `claude -p`, streaming the reply.
 
 Output is `--output-format stream-json`: partial text arrives as `stream_event` lines
 carrying `content_block_delta`/`text_delta`, and the run ends with a `result` line whose
@@ -11,18 +11,19 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from typing import Any
+from uuid import uuid4
 
 from ..config import ClaudeCliAdapter as ClaudeCliConfig
 from .base import AdapterError, AdapterEvent, CliEvent, Delta, Final, dollar_amount, token_usage
 from .subprocess_util import Process
 
 
-def build_argv(config: ClaudeCliConfig) -> list[str]:
+def build_argv(config: ClaudeCliConfig, session_id: str, *, new: bool) -> list[str]:
     argv = [
         config.executable,
         "-p",
-        "--resume",
-        config.session_id,
+        "--session-id" if new else "--resume",
+        session_id,
         "--output-format",
         "stream-json",
         "--verbose",
@@ -49,13 +50,19 @@ def text_delta(event: dict[str, Any]) -> str | None:
 class ClaudeCliAdapter:
     def __init__(self, config: ClaudeCliConfig) -> None:
         self.config = config
-        self.argv = build_argv(config)
 
-    async def run(self, prompt: str) -> AsyncIterator[AdapterEvent]:
+    def run(self, prompt: str) -> AsyncIterator[AdapterEvent]:
+        return self.run_session(prompt, self.config.session_id)
+
+    async def run_session(self, prompt: str, session_id: str | None) -> AsyncIterator[AdapterEvent]:
+        new = session_id is None
+        requested_id = str(uuid4()) if new else session_id
+        assert requested_id is not None
+        argv = build_argv(self.config, requested_id, new=new)
         result: dict[str, Any] | None = None
         cwd = str(self.config.cwd) if self.config.cwd else None
         try:
-            async with Process(self.argv, prompt, cwd=cwd) as proc:
+            async with Process(argv, prompt, cwd=cwd) as proc:
                 async for line in proc.lines():
                     try:
                         event = json.loads(line)
@@ -90,10 +97,17 @@ class ClaudeCliAdapter:
         if result is None:
             raise AdapterError(f"claude exited with {code} without a result: {err.strip()}")
         cost = dollar_amount(result.get("total_cost_usd"))
-        if result.get("is_error") or result.get("subtype") != "success":
+        if code != 0 or result.get("is_error") or result.get("subtype") != "success":
             detail = result.get("result") or result.get("errors") or err.strip()
             raise AdapterError(f"claude run failed ({result.get('subtype')}): {detail}")
         text = result.get("result")
         if not isinstance(text, str):
             raise AdapterError("claude result has no text")
-        yield Final(text, cost_usd=cost, cost_is_cumulative=True)
+        reported_id = result.get("session_id")
+        if new and not text.strip():
+            raise AdapterError("claude returned an empty first reply")
+        if new and reported_id != requested_id:
+            raise AdapterError("claude did not confirm the new session ID")
+        if not isinstance(reported_id, str) or not reported_id:
+            reported_id = requested_id
+        yield Final(text, cost_usd=cost, cost_is_cumulative=True, session_id=reported_id)

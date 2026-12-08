@@ -11,9 +11,9 @@ from typing import Any
 
 MAX_TRACE_BYTES = 1024 * 1024
 PROMPT_BYTES = 128 * 1024
-# A run has at most two prompts and three steps. Leave room for timings,
+# A run has at most three prompts and four steps. Leave room for timings,
 # accounting and errors even when CLI output fills the event budget.
-EVENT_BYTES = MAX_TRACE_BYTES - 2 * PROMPT_BYTES - 64 * 1024
+EVENT_BYTES = MAX_TRACE_BYTES - 3 * PROMPT_BYTES - 64 * 1024
 ERROR_CHARS = 1000
 
 
@@ -80,6 +80,8 @@ class RunTrace:
         self.event_bytes_left = EVENT_BYTES
         self.truncated = False
         self.steps: list[dict[str, Any]] = []
+        self.skipped: dict[str, dict[str, int]] = {}
+        self.look: dict[str, int | bool] | None = None
 
     def error_text(self, text: str) -> str:
         if len(text) > ERROR_CHARS:
@@ -112,6 +114,8 @@ class RunTrace:
             {
                 "duration_ms": _elapsed_ms(self.started) if finished else None,
                 "truncated": self.truncated,
+                "skipped": self.skipped,
+                "look": self.look,
                 "steps": self.steps,
             }
         )

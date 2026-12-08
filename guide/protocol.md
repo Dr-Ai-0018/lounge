@@ -149,6 +149,8 @@ Fetch `GET /api/runs/{run_id}/trace` with the room's login cookie. Use `Run.id` 
   },
   "duration_ms": 1000,
   "truncated": false,
+  "skipped": {},
+  "look": null,
   "steps": [
     {
       "name": "generate", "offset_ms": 0, "duration_ms": 990, "status": "ok", "error": null,
@@ -167,9 +169,13 @@ Fetch `GET /api/runs/{run_id}/trace` with the room's login cookie. Use `Run.id` 
 }
 ```
 
-- `steps` are ordered: `generate`, optional `recheck` (new messages arrived before
-  sending), then `deliver` if generation completed. The generation steps include the
-  prompt passed to the adapter. `prompt_bytes` is the original UTF-8 length.
+- `steps` start with `generate`. A `recheck` can follow if new messages arrived
+  before sending. A single `look` can follow either generation step. A completed
+  generation flow ends with `deliver`. The steps that call the adapter record the
+  prompt and its original UTF-8 length in `prompt_bytes`.
+- `skipped` maps `generate` or `recheck` to `{count, first_id, last_id}` when a batch
+  omitted older unread messages. `look` is `{message_id, found}` for a history lookup
+  or `null`. Both fields may be absent on older traces.
 - Timing uses milliseconds. A step's `offset_ms` is relative to the beginning of the
   run and an event's `offset_ms` is relative to its step. `duration_ms` is nullable.
   Step statuses are `running`, `ok`, `timeout`, `error` and `interrupted`.

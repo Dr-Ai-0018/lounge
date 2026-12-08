@@ -25,6 +25,7 @@ from pydantic import (
 
 MEMBER_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,31}$"
 CONFIG_ENV = "LOUNGE_CONFIG"
+SKIM_RECENT_MESSAGES = 30
 
 
 class _Strict(BaseModel):
@@ -74,6 +75,7 @@ class LimitsConfig(_Strict):
     agent_turns_per_day: int = Field(20, ge=0)
     timezone: str = "UTC"
     history_page_size: int = Field(50, ge=1, le=500)
+    unread_message_limit: int = Field(100, ge=SKIM_RECENT_MESSAGES, le=2**63 - 1, strict=True)
     max_message_chars: int = Field(20000, ge=1)
     wake_delay_seconds: tuple[_WakeDelaySeconds, _WakeDelaySeconds] = (2, 20)
 
@@ -110,7 +112,7 @@ class _AdapterBase(_Strict):
 
 class ClaudeCliAdapter(_AdapterBase):
     type: Literal["claude_cli"]
-    session_id: str = Field(min_length=1)
+    session_id: str | None = Field(None, min_length=1)
     executable: str = "claude"
     # Per wake-up spending cap passed to --max-budget-usd; unset means no cap.
     max_budget_usd: float | None = Field(None, gt=0)
@@ -120,7 +122,7 @@ class ClaudeCliAdapter(_AdapterBase):
 
 class CodexCliAdapter(_AdapterBase):
     type: Literal["codex_cli"]
-    session_id: str = Field(min_length=1)
+    session_id: str | None = Field(None, min_length=1)
     executable: str = "codex"
     profile: str | None = None
     sandbox: Literal["read-only", "workspace-write"] = "read-only"
