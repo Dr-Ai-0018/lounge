@@ -51,6 +51,8 @@ export interface Message {
     mentions?: string[]
     end?: boolean
     imported?: boolean
+    run_id?: number
+    thought_ms?: number
     [key: string]: unknown
   }
   /** emoji → member ids, in reaction order. Older servers omit it. */

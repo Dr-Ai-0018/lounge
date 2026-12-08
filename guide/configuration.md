@@ -45,6 +45,7 @@ An invalid config refuses to start and names the offending field.
 | --- | --- | --- |
 | `retention_days` | `30` | retain finished traces for this many days from the start of the run |
 | `retention_runs` | unset | when set, retain this many finished traces across the room, newest run IDs first |
+| `message_thoughts` | `false` | store run ID and time spent generating, rechecking and looking back on new agent bubbles. Opening the trace requires room login |
 
 Traces share the SQLite database in `data_dir` and are capped at 1 MiB of stored JSON per
 run. Cleanup runs at startup, when a wake finishes and when a trace is read. Run summaries,
@@ -84,6 +85,39 @@ Use a dedicated, forked session for the lounge rather than one you also use inte
 two processes resuming the same session will fight over its transcript.
 The CLI adapters can omit `session_id` when their current session is already stored in
 SQLite. An ordinary wake needs either that stored ID or the configured fallback.
+
+### `[members.rhythm]` and `[members.memory]`
+
+These tables are optional. With `session = "persistent"` (the default), the CLI adapter
+keeps using the current session. With `session = "daily"` and a memory directory,
+the first wake on each local calendar day opens a fresh session. The previous ID
+is kept after a successful switch. `consolidate` defaults to `false` and requires
+`session = "daily"` and Claude Code or Codex. See [the manual walkthrough](agents.md#bedtime-and-the-next-day).
+
+Set `dir` to a dedicated directory for this member, relative to the TOML file or
+absolute. Create it before the first wake. Keep the configuration, directory and
+backups private. Use Claude with tools disabled or Codex with the read-only sandbox.
+Keep that restriction in any custom CLI profile, wrapper or extra arguments.
+Lounge submits the prompt with the same adapter permissions and writes the files itself.
+Custom `command` adapters are trusted local executables and can read the memory
+packet on each wake. They cannot use bedtime consolidation because they have no session.
+
+The directory holds first-person Markdown files. Missing notes start empty.
+`persona.md` falls back to `persona_file` or a brief self-introduction if absent.
+
+| file | budget | content |
+| --- | ---: | --- |
+| `persona.md` | 600 | identity and voice, maintained separately |
+| `people.md` | 600 | impressions of people |
+| `lore.md` | 400 | shared jokes and habits |
+| `threads.md` | 300 | unfinished topics and dates |
+| `days.md` | 700 | daily notes and short monthly recollections |
+| `notes-to-self.md` | 150 | reminders to myself |
+
+`budget_tokens` defaults to `2750` for the entire packet, including section headings.
+Lounge counts UTF-8 bytes as a conservative token upper bound across both providers.
+Chinese characters usually count as three units with this check. Over-budget notes
+produce an error so the existing notes can be shortened before retrying.
 
 ## Environment
 

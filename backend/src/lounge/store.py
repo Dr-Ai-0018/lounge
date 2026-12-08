@@ -55,7 +55,8 @@ CREATE TABLE IF NOT EXISTS agent_cursors (
 CREATE TABLE IF NOT EXISTS agent_sessions (
     agent_id    TEXT PRIMARY KEY,
     current_id  TEXT NOT NULL,
-    previous_id TEXT
+    previous_id TEXT,
+    session_day TEXT
 );
 CREATE TABLE IF NOT EXISTS reactions (
     message_id INTEGER NOT NULL REFERENCES messages(id),
@@ -161,6 +162,13 @@ class UnreadBatch:
     skipped: SkippedMessages | None = None
 
 
+@dataclass(frozen=True)
+class SocialFeedback:
+    sent: int
+    replies: int
+    reactions: dict[str, int]
+
+
 def _row_to_message(row: sqlite3.Row, reactions: dict[str, list[str]]) -> Message:
     return Message(
         id=row["id"],
@@ -220,6 +228,11 @@ class Store:
         self._db.execute("PRAGMA foreign_keys=ON")
         self._db.executescript(SCHEMA)
         self._migrate_wake_runs()
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in self._db.execute("PRAGMA table_info(agent_sessions)")}
+            if "session_day" not in columns:
+                self._db.execute("ALTER TABLE agent_sessions ADD COLUMN session_day TEXT")
         self._db.executescript(RUN_LOG_SCHEMA)
 
     def _migrate_wake_runs(self) -> None:
@@ -414,6 +427,49 @@ class Store:
 
         return await self._run(op)
 
+    async def messages_in_day(self, start: str, end: str, limit: int) -> list[Message]:
+        def op(db: sqlite3.Connection) -> list[Message]:
+            rows = db.execute(
+                "SELECT * FROM messages WHERE julianday(created_at) >= julianday(?)"
+                " AND julianday(created_at) < julianday(?)"
+                " ORDER BY julianday(created_at) DESC, id DESC LIMIT ?",
+                (start, end, limit),
+            ).fetchall()
+            return [_row_to_message(row, {}) for row in reversed(rows)]
+
+        return await self._run(op)
+
+    async def social_feedback(self, agent_id: str, start: str, end: str) -> SocialFeedback:
+        def op(db: sqlite3.Connection) -> SocialFeedback:
+            db.execute("BEGIN")
+            own = """
+                WITH own AS (
+                    SELECT id FROM messages WHERE author = ?
+                    AND julianday(created_at) >= julianday(?)
+                    AND julianday(created_at) < julianday(?)
+                )
+            """
+            bounds = (agent_id, start, end)
+            sent = db.execute(f"{own} SELECT COUNT(*) FROM own", bounds).fetchone()[0]
+            replies = db.execute(
+                f"{own} SELECT COUNT(*) FROM messages AS m JOIN own ON m.reply_to = own.id"
+                " WHERE author != ? AND julianday(m.created_at) >= julianday(?)"
+                " AND julianday(m.created_at) < julianday(?)",
+                (*bounds, *bounds),
+            ).fetchone()[0]
+            reactions = dict(
+                db.execute(
+                    f"{own} SELECT emoji, COUNT(*) FROM reactions AS r"
+                    " JOIN own ON r.message_id = own.id"
+                    " WHERE member != ? AND julianday(r.created_at) >= julianday(?)"
+                    " AND julianday(r.created_at) < julianday(?) GROUP BY emoji ORDER BY emoji",
+                    (*bounds, *bounds),
+                ).fetchall()
+            )
+            return SocialFeedback(sent, replies, reactions)
+
+        return await self._run(op)
+
     async def unread_batch(
         self, agent_id: str, after_id: int | None, *, limit: int, first_page: int
     ) -> UnreadBatch:
@@ -561,18 +617,31 @@ class Store:
         return await self._run(op)
 
     async def set_agent_session(
-        self, agent_id: str, session_id: str, *, fallback: str | None
+        self, agent_id: str, session_id: str, *, fallback: str | None, day: str | None = None
     ) -> None:
         def op(db: sqlite3.Connection) -> None:
             db.execute(
-                "INSERT INTO agent_sessions (agent_id, current_id, previous_id) VALUES (?, ?, ?)"
+                "INSERT INTO agent_sessions (agent_id, current_id, previous_id, session_day)"
+                " VALUES (?, ?, ?, ?)"
                 " ON CONFLICT(agent_id) DO UPDATE SET"
-                " previous_id = agent_sessions.current_id, current_id = excluded.current_id"
+                " previous_id = agent_sessions.current_id, current_id = excluded.current_id,"
+                " session_day = excluded.session_day"
                 " WHERE agent_sessions.current_id != excluded.current_id",
-                (agent_id, session_id, fallback if fallback != session_id else None),
+                (agent_id, session_id, fallback if fallback != session_id else None, day),
             )
 
         await self._run(op)
+
+    async def dated_agent_session(self, agent_id: str) -> tuple[str, str] | None:
+        def op(db: sqlite3.Connection) -> tuple[str, str] | None:
+            row = db.execute(
+                "SELECT current_id, session_day FROM agent_sessions"
+                " WHERE agent_id = ? AND session_day IS NOT NULL",
+                (agent_id,),
+            ).fetchone()
+            return (row["current_id"], row["session_day"]) if row else None
+
+        return await self._run(op)
 
     # -- wake runs ------------------------------------------------------------
 

@@ -21,7 +21,7 @@ import logging
 from asyncio import sleep
 from collections.abc import Coroutine
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
 from random import uniform
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -32,9 +32,19 @@ from ..config import LoungeConfig, MemberConfig
 from ..hub import Hub
 from ..store import Message, Store, UnreadBatch
 from .bubbles import split_bubbles
+from .memory import (
+    MemoryError_,
+    memory_packet,
+    parse_update,
+    publish_memory,
+    read_memory,
+    validate_memory,
+)
 from .prompt import (
     SEND_MARKER,
     MarkerFilter,
+    build_bedtime_prompt,
+    build_day_context,
     build_look_prompt,
     build_prompt,
     build_recheck_prompt,
@@ -71,6 +81,7 @@ class _ActiveRun:
     cost_usd: float | None = None
     new_session: bool = False
     session_id: str | None = None
+    day: str | None = None
 
     def interrupt(self, reason: str) -> None:
         if self.interruption is None:
@@ -112,6 +123,8 @@ class WakeEngine:
         self._pending: dict[str, _PendingWake] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._active: dict[str, _ActiveRun] = {}
+        self._session_locks = {agent.id: asyncio.Lock() for agent in config.agents}
+        self._consolidations: set[asyncio.Task[str]] = set()
         self._schedule_lock = asyncio.Lock()
         self._closing = False
         self._quiet = False
@@ -205,6 +218,66 @@ class WakeEngine:
             for run in self._active.values():
                 run.interrupt("lounge shut down")
         await self.idle()
+        await asyncio.gather(*self._consolidations, return_exceptions=True)
+
+    async def consolidate(self, agent: MemberConfig, day: date) -> str:
+        if self._closing or not agent.rhythm.consolidate:
+            raise MemoryError_("consolidation is disabled")
+        today = date.fromisoformat(self._today())
+        if day not in (today, today - timedelta(days=1)):
+            raise MemoryError_("choose today or yesterday in the room timezone")
+        task = asyncio.create_task(self._consolidate(agent, day), name=f"consolidate:{agent.id}")
+        self._consolidations.add(task)
+        task.add_done_callback(self._consolidation_done)
+        return await asyncio.shield(task)
+
+    def _consolidation_done(self, task: asyncio.Task[str]) -> None:
+        self._consolidations.discard(task)
+        # Retrieve exceptions even if the initiating HTTP request disconnected.
+        if not task.cancelled():
+            task.exception()
+
+    async def _consolidate(self, agent: MemberConfig, day: date) -> str:
+        async with self._session_locks[agent.id]:
+            day_str = day.isoformat()
+            feedback = await self.store.social_feedback(
+                agent.id, self._midnight(day), self._midnight(day + timedelta(days=1))
+            )
+            if not feedback.sent:
+                return "no_chat"
+            state_key = f"consolidated:{agent.id}:{day_str}"
+            if await self.store.get_state(state_key) is not None:
+                return "already_done"
+            session = await self.store.dated_agent_session(agent.id)
+            if session is None or session[1] != day_str:
+                raise MemoryError_("the requested day's session is no longer current")
+            adapter = self.adapters[agent.id]
+            assert isinstance(adapter, SessionAdapter) and agent.adapter and agent.memory
+            original = await asyncio.to_thread(read_memory, agent.memory)
+            fallback = self._memory_persona(agent, original)
+            sections = {"persona": fallback} | original
+            validate_memory(agent.memory, sections)
+            editable_packet = memory_packet(
+                {name: value for name, value in original.items() if name != "persona"}
+            )
+            prompt = build_bedtime_prompt(
+                day_str, feedback, editable_packet, agent.memory.budget_tokens
+            )
+            final = None
+            async with asyncio.timeout(agent.adapter.timeout_seconds):
+                async for event in adapter.run_session(prompt, session[0]):
+                    if isinstance(event, Final):
+                        final = event
+            if final is None or (final.session_id and final.session_id != session[0]):
+                raise AdapterError("adapter did not finish in the selected session")
+            if final.cost_is_cumulative and final.cost_usd is not None:
+                await self.store.claude_cost_delta(session[0], final.cost_usd)
+            updates = parse_update(final.text)
+            await asyncio.to_thread(
+                publish_memory, agent.memory, day, original, updates, fallback_persona=fallback
+            )
+            await self.store.set_state(state_key, "1")
+            return "ok"
 
     # -- scheduling -----------------------------------------------------------
 
@@ -254,6 +327,9 @@ class WakeEngine:
     def _today(self) -> str:
         return datetime.now(self._tz).date().isoformat()
 
+    def _midnight(self, day: date) -> str:
+        return datetime.combine(day, time.min, self._tz).isoformat()
+
     async def _limits_view(self, day: str) -> dict[str, int]:
         return {
             "turns_per_day": self.config.limits.agent_turns_per_day,
@@ -285,6 +361,10 @@ class WakeEngine:
             # Stopping the timer must leave the drain alive for a manual or later wake.
             await asyncio.gather(pending.delay, return_exceptions=True)
 
+        async with self._session_locks[agent.id]:
+            await self._wake_locked(agent, pending)
+
+    async def _wake_locked(self, agent: MemberConfig, pending: _PendingWake) -> None:
         turns_left: int | None = None
         async with self._schedule_lock:
             # A cancelled batch may already have been replaced by a new one.
@@ -294,7 +374,8 @@ class WakeEngine:
             if pending.delay is not None and not pending.delay.cancelled():
                 pending.delay.result()
             queued = pending.trigger
-            batch = await self._batch(agent.id, manual=queued == MANUAL)
+            revisit = queued == MANUAL and agent.rhythm.session != "daily"
+            batch = await self._batch(agent.id, manual=revisit)
             if not batch.messages and queued != MANUAL:
                 return
             day = self._today()
@@ -309,7 +390,9 @@ class WakeEngine:
                     return
                 turns_left = cap - used - 1
             run_id = await self.store.start_run(agent.id, trigger, day)
-            self._active[agent.id] = _ActiveRun(quiet=self._quiet, new_session=pending.new_session)
+            self._active[agent.id] = _ActiveRun(
+                quiet=self._quiet, new_session=pending.new_session, day=day
+            )
 
         await self._run(agent, run_id, trigger, batch, turns_left)
 
@@ -332,12 +415,11 @@ class WakeEngine:
         timeout = agent.adapter.timeout_seconds if agent.adapter else 300
         try:
             deadline = asyncio.get_running_loop().time() + timeout
-            persona = self._read_persona(agent)
-            initial_notice = self._record_skim(run, "generate", batch)
-            prompt = build_prompt(
-                self.config, agent, messages, persona, turns_left, skim_notice=initial_notice
-            )
             previous = await self._load_session(agent, run)
+            initial_notice = self._record_skim(run, "generate", batch)
+            prompt = await self._wake_prompt(
+                agent, run, messages, turns_left, skim_notice=initial_notice
+            )
             final = await self._generate(agent, run_id, run, "generate", prompt, deadline)
             await self._commit_session(agent.id, run, final, previous)
             seen = batch.through
@@ -417,6 +499,9 @@ class WakeEngine:
             return None
         stored = await self.store.agent_session(agent.id)
         previous = stored[0] if stored else getattr(agent.adapter, "session_id", None)
+        if agent.rhythm.session == "daily":
+            dated = await self.store.dated_agent_session(agent.id)
+            run.new_session |= dated != (previous, run.day)
         if not run.new_session:
             if previous is None:
                 raise AdapterError("no current session; an initial session ID is required")
@@ -432,7 +517,9 @@ class WakeEngine:
         if not session_id or (run.new_session and session_id == previous):
             raise AdapterError("adapter did not return a new session ID")
         run.check_interruption()
-        await self.store.set_agent_session(agent_id, session_id, fallback=previous)
+        member = self.config.member(agent_id)
+        day = run.day if member is not None and member.rhythm.session == "daily" else None
+        await self.store.set_agent_session(agent_id, session_id, fallback=previous, day=day)
         run.session_id = session_id
 
     async def _resolve_look(
@@ -503,6 +590,11 @@ class WakeEngine:
         step: TraceStep,
     ) -> None:
         mentions: set[str] = set()
+        reply_meta = (
+            {"run_id": run_id, "thought_ms": run.trace.thought_ms}
+            if self.config.run_log.message_thoughts
+            else {}
+        )
         run.sending = True
         for index, bubble in enumerate(bubbles):
             if index:
@@ -517,7 +609,7 @@ class WakeEngine:
             message = await self.chat.post(
                 agent_id,
                 bubble,
-                meta={"end": True} if last and ended else None,
+                meta={**reply_meta, "end": True} if last and ended else reply_meta,
                 extra_event={"run_id": run_id},
                 notify_listeners=False,
             )
@@ -605,3 +697,44 @@ class WakeEngine:
         except OSError as exc:
             log.warning("cannot read persona for %s: %s", agent.id, exc)
             return None
+
+    def _memory_persona(self, agent: MemberConfig, sections: dict[str, str]) -> str:
+        if "persona" in sections:
+            return sections["persona"]
+        return self._read_persona(agent) or f"我是{agent.display_name}。"
+
+    async def _wake_prompt(
+        self,
+        agent: MemberConfig,
+        run: _ActiveRun,
+        messages: list[Message],
+        turns_left: int | None,
+        *,
+        skim_notice: str | None,
+    ) -> str:
+        first = None
+        session_adapter = isinstance(self.adapters[agent.id], SessionAdapter)
+        continuing = agent.rhythm.session == "daily" and session_adapter and not run.new_session
+        if agent.memory is not None and (run.new_session or not session_adapter):
+            assert run.day is not None
+            today = date.fromisoformat(run.day)
+            yesterday = await self.store.messages_in_day(
+                self._midnight(today - timedelta(days=1)), self._midnight(today), 20
+            )
+            sections = await asyncio.to_thread(read_memory, agent.memory)
+            sections.setdefault("persona", self._memory_persona(agent, sections))
+            validate_memory(agent.memory, sections)
+            first = build_day_context(self.config, memory_packet(sections), yesterday)
+            recap_ids = {message.id for message in yesterday}
+            messages = [message for message in messages if message.id not in recap_ids]
+        persona = self._read_persona(agent) if not continuing and first is None else None
+        return build_prompt(
+            self.config,
+            agent,
+            messages,
+            persona,
+            turns_left,
+            skim_notice=skim_notice,
+            continuing=continuing,
+            first_context=first,
+        )

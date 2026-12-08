@@ -5,6 +5,7 @@ import { renderMarkdown } from '../lib/markdown'
 import type { GroupPosition } from '../lib/timeline'
 import { reducedMotion } from '../lib/motion'
 import type { ChatRow, RoomStore } from '../stores/room'
+import TraceView from './TraceView.vue'
 
 const props = defineProps<{
   row: ChatRow
@@ -58,6 +59,15 @@ const time = computed(() => new Date(props.row.created_at).toLocaleTimeString('z
   hour12: false,
 }))
 const fullTime = computed(() => new Date(props.row.created_at).toLocaleString('zh-CN'))
+const thought = computed(() => {
+  const { run_id, thought_ms } = props.row.meta
+  // One reply arrives as several bubbles; label only the bubble that closes the group.
+  if (author.value.kind !== 'agent' || props.row.draft || !['single', 'last'].includes(props.position)
+    || typeof run_id !== 'number' || !Number.isSafeInteger(run_id) || run_id < 1
+    || typeof thought_ms !== 'number' || !Number.isSafeInteger(thought_ms) || thought_ms < 0) return
+  return { runId: run_id, seconds: Number((thought_ms / 1000).toFixed(1)) }
+})
+const traceOpen = ref(false)
 const showActions = ref(false)
 const picking = ref(false)
 const pickButton = ref<HTMLButtonElement>()
@@ -202,6 +212,17 @@ onBeforeUnmount(() => {
             <button v-for="emoji in choices" :key="emoji" class="pick" :aria-label="`回应 ${emoji}`" @click="react(emoji)">{{ emoji }}</button>
           </div>
         </Transition>
+      </div>
+      <div v-if="thought" class="message-thought">
+        <button
+          v-if="room.state.authEnabled"
+          type="button"
+          class="text-button"
+          :aria-expanded="traceOpen"
+          @click="traceOpen = !traceOpen"
+        >想了 {{ thought.seconds }} 秒</button>
+        <span v-else>想了 {{ thought.seconds }} 秒</span>
+        <TraceView v-if="traceOpen && room.state.authEnabled" :run-id="thought.runId" />
       </div>
       <TransitionGroup v-if="reactions.length" name="chip" tag="div" class="reactions">
         <button

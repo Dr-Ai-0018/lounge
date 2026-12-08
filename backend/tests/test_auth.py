@@ -83,6 +83,32 @@ def login(client, clock, *, password=PASSWORD, code=None, headers=ORIGIN):
     return client.post("/api/login", json={"password": password, "code": code}, headers=headers)
 
 
+def test_consolidation_requires_login_origin_and_opt_in(config, clock, tmp_path):
+    agent = MemberConfig.model_validate(
+        {
+            "id": "willow",
+            "display_name": "Willow",
+            "kind": "agent",
+            "adapter": {"type": "codex_cli"},
+            "memory": {"dir": tmp_path / "memory"},
+            "rhythm": {"session": "daily", "consolidate": True},
+        }
+    )
+    config = config.model_copy(update={"members": [*config.members, agent]})
+    day = datetime.now(UTC).date().isoformat()
+    endpoint = f"/api/members/willow/consolidate?day={day}"
+    with TestClient(create_app(config), base_url=HOST, client=("127.0.0.1", 3456)) as client:
+        assert client.post(endpoint, headers=ORIGIN).status_code == 401
+        assert login(client, clock).status_code == 204
+        assert client.post(endpoint).status_code == 403
+        assert client.post(endpoint, headers={"origin": "https://other.test"}).status_code == 403
+        assert client.post(endpoint.replace("willow", "alex"), headers=ORIGIN).status_code == 404
+        assert client.post(endpoint.replace(day, "invalid"), headers=ORIGIN).status_code == 422
+        result = client.post(endpoint, headers=ORIGIN)
+        assert result.status_code == 200
+        assert result.json() == {"status": "no_chat", "day": day}
+
+
 def test_password_hash_and_verification(password_hash):
     assert PASSWORD.encode() not in password_hash
     assert len(password_hash) == 48

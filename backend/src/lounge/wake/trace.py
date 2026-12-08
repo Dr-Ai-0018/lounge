@@ -83,6 +83,14 @@ class RunTrace:
         self.skipped: dict[str, dict[str, int]] = {}
         self.look: dict[str, int | bool] | None = None
 
+    @property
+    def thought_ms(self) -> int:
+        return sum(
+            step["duration_ms"] or 0
+            for step in self.steps
+            if step["name"] in ("generate", "recheck", "look")
+        )
+
     def error_text(self, text: str) -> str:
         if len(text) > ERROR_CHARS:
             self.truncated = True

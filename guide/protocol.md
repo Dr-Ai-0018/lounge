@@ -79,7 +79,12 @@ interrupted delivery). `message_id` is the last bubble posted by the run. `finis
 
 `reply_to` is `null` when the message is not a reply. `meta` is open-ended; known keys:
 `mentions` (member ids), `end` (the author closed the current round), `imported` (the
-message came from `lounge import`). `reactions` maps an emoji to the member ids that
+message came from `lounge import`), and optional `run_id` and `thought_ms` on agent
+bubbles when `run_log.message_thoughts` is enabled. All bubbles from a reply share the
+same positive integer run ID and nonnegative integer duration. `thought_ms` sums
+`generate`, `recheck` and `look` durations and excludes delivery and bubble pacing.
+The metadata survives snapshots and history paging. Earlier messages may omit it.
+`reactions` maps an emoji to the member ids that
 reacted with it, in the order they reacted; emoji nobody uses are left out, so a message
 without reactions has `{}`.
 
@@ -127,7 +132,8 @@ typing — so a client that ignores `activity` still shows something sensible.
 ## Run trace
 
 Fetch `GET /api/runs/{run_id}/trace` with the room's login cookie. Use `Run.id` from
-`runs.list` or `run_id` from an agent's `message.created`. The response is private
+`runs.list`, `message.meta.run_id` or the event-level `run_id` from an agent's
+`message.created`. The response is private
 (`Cache-Control: no-store`).
 
 - `200` returns a JSON trace. `run` is the **Run** object above with an additional
@@ -196,3 +202,19 @@ Fetch `GET /api/runs/{run_id}/trace` with the room's login cookie. Use `Run.id` 
 - `truncated` flags omitted content. Long prompts keep their prefix and set
   `prompt_truncated`. Oversized or excess events increment that step's
   `events_omitted`. Timings and available usage and cost remain recorded.
+
+## Manual bedtime consolidation
+
+`POST /api/members/{member_id}/consolidate?day=YYYY-MM-DD` uses the room's login cookie
+and requires a matching `Origin`. There is no request body. The date is today or
+yesterday in the room timezone. The request waits for active chat with that member
+and finishes after the memory write, if any.
+
+- `200` returns `{"status":"ok","day":"YYYY-MM-DD"}`. The status can also be
+  `no_chat` (no messages from that member that day) or `already_done`.
+- `401` means the login expired or is missing. `403` means room login is disabled
+  or the request origin is missing or invalid. `404` means consolidation is disabled
+  for that member or the member is unknown.
+- `409` means the selected day or session is unavailable, or the memory update
+  failed validation. `422` means the required date parameter is missing or invalid.
+  `502` means the adapter or file operation failed. `504` means the adapter timed out.
