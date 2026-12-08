@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
 
-from .config import RunLogConfig
+from .config import SKIM_RECENT_MESSAGES, RunLogConfig
 
 T = TypeVar("T")
 
@@ -51,6 +51,11 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE TABLE IF NOT EXISTS agent_cursors (
     agent_id     TEXT PRIMARY KEY,
     last_seen_id INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    agent_id    TEXT PRIMARY KEY,
+    current_id  TEXT NOT NULL,
+    previous_id TEXT
 );
 CREATE TABLE IF NOT EXISTS reactions (
     message_id INTEGER NOT NULL REFERENCES messages(id),
@@ -137,6 +142,23 @@ class Message:
             "meta": self.meta,
             "reactions": self.reactions,
         }
+
+
+@dataclass(frozen=True)
+class SkippedMessages:
+    count: int
+    first_id: int
+    last_id: int
+
+    def notice(self) -> str:
+        return f"中间还有 {self.count} 条没细看（#{self.first_id}–#{self.last_id}）"
+
+
+@dataclass(frozen=True)
+class UnreadBatch:
+    messages: list[Message]
+    through: int | None
+    skipped: SkippedMessages | None = None
 
 
 def _row_to_message(row: sqlite3.Row, reactions: dict[str, list[str]]) -> Message:
@@ -392,6 +414,90 @@ class Store:
 
         return await self._run(op)
 
+    async def unread_batch(
+        self, agent_id: str, after_id: int | None, *, limit: int, first_page: int
+    ) -> UnreadBatch:
+        """Fetch a wake snapshot, retaining direct messages and the latest 30 on overflow."""
+
+        def op(db: sqlite3.Connection) -> UnreadBatch:
+            db.execute("BEGIN")
+            through = db.execute(
+                "SELECT MAX(id) FROM messages WHERE id > ?", (after_id or 0,)
+            ).fetchone()[0]
+            if through is None:
+                return UnreadBatch([], after_id)
+            lower = after_id or 0
+            bounds = (lower, through, agent_id)
+            overflow = db.execute(
+                "SELECT 1 FROM messages WHERE id > ? AND id <= ? AND author != ?"
+                " ORDER BY id DESC LIMIT 1 OFFSET ?",
+                (*bounds, limit),
+            ).fetchone()
+            if overflow is None:
+                if after_id is None:
+                    rows = db.execute(
+                        "SELECT * FROM (SELECT * FROM messages WHERE id <= ?"
+                        " ORDER BY id DESC LIMIT ?) WHERE author != ? ORDER BY id",
+                        (through, first_page, agent_id),
+                    )
+                else:
+                    rows = db.execute(
+                        "SELECT * FROM messages WHERE id > ? AND id <= ? AND author != ?"
+                        " ORDER BY id",
+                        bounds,
+                    )
+                return UnreadBatch([_row_to_message(row, {}) for row in rows], through)
+
+            recent_start = db.execute(
+                "SELECT id FROM messages WHERE id > ? AND id <= ? AND author != ?"
+                " ORDER BY id DESC LIMIT 1 OFFSET ?",
+                (*bounds, SKIM_RECENT_MESSAGES - 1),
+            ).fetchone()[0]
+            # Classify older rows without fetching their message bodies.
+            older = """
+                FROM messages AS m
+                LEFT JOIN messages AS parent ON parent.id = m.reply_to
+                WHERE m.id > ? AND m.id < ? AND m.author != ?
+            """
+            direct = """
+                (COALESCE(parent.author = ?, 0) OR EXISTS (
+                    SELECT 1 FROM json_each(m.meta, '$.mentions') WHERE value = ?
+                ))
+            """
+            params = (lower, recent_start, agent_id, agent_id, agent_id)
+            count, first, last = db.execute(
+                f"SELECT COUNT(*), MIN(m.id), MAX(m.id) {older} AND NOT {direct}", params
+            ).fetchone()
+            rows = db.execute(
+                f"SELECT m.* {older} AND {direct}"
+                " UNION ALL SELECT * FROM messages WHERE id >= ? AND id <= ? AND author != ?"
+                " ORDER BY id",
+                (*params, recent_start, through, agent_id),
+            )
+            skipped = SkippedMessages(count, first, last) if count else None
+            return UnreadBatch([_row_to_message(row, {}) for row in rows], through, skipped)
+
+        return await self._run(op)
+
+    async def messages_around(self, message_id: int, through: int) -> list[Message]:
+        """The requested historical message plus up to five neighbours on either side."""
+        if not 0 < message_id <= through:
+            return []
+
+        def op(db: sqlite3.Connection) -> list[Message]:
+            rows = db.execute(
+                "SELECT * FROM (SELECT * FROM messages WHERE id < ? ORDER BY id DESC LIMIT 5)"
+                " UNION ALL SELECT * FROM messages WHERE id = ?"
+                " UNION ALL SELECT * FROM (SELECT * FROM messages"
+                " WHERE id > ? AND id <= ? ORDER BY id LIMIT 5) ORDER BY id",
+                (message_id, message_id, message_id, through),
+            ).fetchall()
+            if not any(row["id"] == message_id for row in rows):
+                return []
+            return [_row_to_message(row, {}) for row in rows]
+
+        return await self._run(op)
+
     async def latest_message_id(self) -> int:
         def op(db: sqlite3.Connection) -> int:
             row = db.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()
@@ -442,6 +548,31 @@ class Store:
 
     async def set_cursor(self, agent_id: str, last_seen_id: int) -> None:
         await self._run(lambda db: _set_cursor(db, agent_id, last_seen_id))
+
+    # -- agent sessions -------------------------------------------------------
+
+    async def agent_session(self, agent_id: str) -> tuple[str, str | None] | None:
+        def op(db: sqlite3.Connection) -> tuple[str, str | None] | None:
+            row = db.execute(
+                "SELECT current_id, previous_id FROM agent_sessions WHERE agent_id = ?", (agent_id,)
+            ).fetchone()
+            return (row["current_id"], row["previous_id"]) if row else None
+
+        return await self._run(op)
+
+    async def set_agent_session(
+        self, agent_id: str, session_id: str, *, fallback: str | None
+    ) -> None:
+        def op(db: sqlite3.Connection) -> None:
+            db.execute(
+                "INSERT INTO agent_sessions (agent_id, current_id, previous_id) VALUES (?, ?, ?)"
+                " ON CONFLICT(agent_id) DO UPDATE SET"
+                " previous_id = agent_sessions.current_id, current_id = excluded.current_id"
+                " WHERE agent_sessions.current_id != excluded.current_id",
+                (agent_id, session_id, fallback if fallback != session_id else None),
+            )
+
+        await self._run(op)
 
     # -- wake runs ------------------------------------------------------------
 

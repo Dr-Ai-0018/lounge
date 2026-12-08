@@ -3,6 +3,7 @@
 import json
 import sys
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 
@@ -71,7 +72,9 @@ async def test_claude_streams_deltas_and_uses_result(tmp_path, monkeypatch):
     )
     events = await collect(build_adapter(cfg), "the prompt")
     assert [e.text for e in events if isinstance(e, Delta)] == ["Hel", "lo"]
-    assert events[-1] == Final("Hello", cost_usd=0.0123, cost_is_cumulative=True)
+    assert events[-1] == Final(
+        "Hello", cost_usd=0.0123, cost_is_cumulative=True, session_id="sess-1"
+    )
     cli = {e.data["type"]: e for e in events if isinstance(e, CliEvent)}
     assert cli["assistant"].data["message"]["content"][0]["input"]["command"] == "pwd"
     assert cli["user"].data["message"]["content"][0]["content"] == "/test"
@@ -94,12 +97,38 @@ async def test_claude_streams_deltas_and_uses_result(tmp_path, monkeypatch):
 
 def test_claude_budget_is_optional():
     cfg = ClaudeCliAdapter(type="claude_cli", session_id="s")
-    assert "--max-budget-usd" not in claude_argv(cfg)
+    assert "--max-budget-usd" not in claude_argv(cfg, "s", new=False)
 
 
 def test_claude_allow_tools_drops_restrictions():
     cfg = ClaudeCliAdapter(type="claude_cli", session_id="s", max_budget_usd=1, allow_tools=True)
-    assert "--tools" not in claude_argv(cfg) and "--strict-mcp-config" not in claude_argv(cfg)
+    argv = claude_argv(cfg, "s", new=False)
+    assert "--tools" not in argv and "--strict-mcp-config" not in argv
+
+
+@pytest.mark.parametrize("confirm", [True, False])
+async def test_claude_preallocates_and_confirms_a_fresh_uuid(tmp_path, monkeypatch, confirm):
+    log = tmp_path / "argv.json"
+    monkeypatch.setenv("ARGV_LOG", str(log))
+    body = CLAUDE_OK
+    if confirm:
+        body = body.replace('"sess-1"', 'sys.argv[sys.argv.index("--session-id") + 1]')
+    adapter = build_adapter(
+        ClaudeCliAdapter(
+            type="claude_cli", session_id="configured", executable=fake_exe(tmp_path, body)
+        )
+    )
+    if confirm:
+        events = [e async for e in adapter.run_session("fresh", None)]
+        assert events[-1].session_id == json.loads(log.read_text())["argv"][2]
+        assert UUID(events[-1].session_id).version == 4
+    else:
+        with pytest.raises(AdapterError, match="did not confirm"):
+            async for _ in adapter.run_session("fresh", None):
+                pass
+    argv = json.loads(log.read_text())["argv"]
+    assert argv[:2] == ["-p", "--session-id"]
+    assert "--resume" not in argv and "configured" not in argv
 
 
 @pytest.mark.parametrize(
@@ -147,7 +176,10 @@ async def test_codex_reads_reply_file(tmp_path, monkeypatch):
         executable=fake_exe(tmp_path, CODEX_OK),
     )
     events = await collect(build_adapter(cfg), "the prompt")
-    assert [e for e in events if not isinstance(e, CliEvent)] == [Delta("Hi!"), Final("Hi!")]
+    assert [e for e in events if not isinstance(e, CliEvent)] == [
+        Delta("Hi!"),
+        Final("Hi!", session_id="t"),
+    ]
     cli = [e for e in events if isinstance(e, CliEvent)]
     command = next(e.data["item"] for e in cli if e.data.get("item", {}).get("command"))
     assert command["command"] == "pwd" and command["aggregated_output"] == "/test"
@@ -163,6 +195,34 @@ async def test_codex_reads_reply_file(tmp_path, monkeypatch):
     assert argv[:5] == ["exec", "-p", "work", "-s", "read-only"]
     assert argv[5] == "resume" and argv[-2:] == ["sess-2", "-"]
     assert "--json" in argv
+
+
+@pytest.mark.parametrize("report_thread", [True, False])
+async def test_codex_requires_thread_id_for_new_session(tmp_path, monkeypatch, report_thread):
+    log = tmp_path / "argv.json"
+    monkeypatch.setenv("ARGV_LOG", str(log))
+    body = CODEX_OK if report_thread else CODEX_OK.replace('"thread.started"', '"other"')
+    adapter = build_adapter(
+        CodexCliAdapter(
+            type="codex_cli", session_id="configured", executable=fake_exe(tmp_path, body)
+        )
+    )
+    if report_thread:
+        events = await collect_session(adapter, None)
+        assert events[-1] == Final("Hi!", session_id="t")
+        argv = json.loads(log.read_text())["argv"]
+        assert "resume" not in argv and "configured" not in argv
+        await collect_session(adapter, events[-1].session_id)
+        assert json.loads(log.read_text())["argv"][-2:] == ["t", "-"]
+    else:
+        with pytest.raises(AdapterError, match="did not report"):
+            await collect_session(adapter, None)
+        argv = json.loads(log.read_text())["argv"]
+        assert "resume" not in argv and "configured" not in argv
+
+
+async def collect_session(adapter, session_id):
+    return [event async for event in adapter.run_session("prompt", session_id)]
 
 
 @pytest.mark.parametrize(

@@ -20,23 +20,25 @@ import asyncio
 import logging
 from asyncio import sleep
 from collections.abc import Coroutine
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from random import uniform
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from ..adapters import Adapter, AdapterError, CliEvent, Delta, Final, build_adapter
+from ..adapters import Adapter, AdapterError, CliEvent, Delta, Final, SessionAdapter, build_adapter
 from ..chat import ChatError, ChatService
 from ..config import LoungeConfig, MemberConfig
 from ..hub import Hub
-from ..store import Message, Store
+from ..store import Message, Store, UnreadBatch
 from .bubbles import split_bubbles
 from .prompt import (
     SEND_MARKER,
     MarkerFilter,
+    build_look_prompt,
     build_prompt,
     build_recheck_prompt,
+    parse_look,
     parse_reactions,
     parse_reply,
 )
@@ -55,6 +57,7 @@ MANUAL = "manual"
 class _PendingWake:
     trigger: str
     delay: asyncio.Task[None] | None = None
+    new_session: bool = False
 
 
 @dataclass
@@ -65,8 +68,9 @@ class _ActiveRun:
     interruption: str | None = None
     wait: asyncio.Task[Final] | asyncio.Task[None] | None = None
     last_message: Message | None = None
-    rechecked_through: int | None = None
     cost_usd: float | None = None
+    new_session: bool = False
+    session_id: str | None = None
 
     def interrupt(self, reason: str) -> None:
         if self.interruption is None:
@@ -143,10 +147,12 @@ class WakeEngine:
             "agents": {a.id: await self.store.agent_stats(a.id, day) for a in self.config.agents},
         }
 
-    async def wake(self, agent_id: str) -> None:
+    async def wake(self, agent_id: str, *, new_session: bool = False) -> None:
+        if new_session and not isinstance(self.adapters.get(agent_id), SessionAdapter):
+            raise AdapterError("this adapter does not support sessions")
         async with self._schedule_lock:
             await self.store.set_state(ROUND_KEY, "1")
-            self._schedule(agent_id, MANUAL)
+            self._schedule(agent_id, MANUAL, new_session=new_session)
 
     async def stop(self, agent_id: str) -> None:
         async with self._schedule_lock:
@@ -207,14 +213,15 @@ class WakeEngine:
         mentioned = [a for a in message.meta.get("mentions", []) if a in agents]
         return mentioned or agents
 
-    def _schedule(self, agent_id: str, trigger: str) -> None:
+    def _schedule(self, agent_id: str, trigger: str, *, new_session: bool = False) -> None:
         if self._closing or agent_id not in self.adapters:
             return
         pending = self._pending.get(agent_id)
         if pending is None:
-            self._pending[agent_id] = _PendingWake(trigger)
+            self._pending[agent_id] = _PendingWake(trigger, new_session=new_session)
         elif trigger == MANUAL:
             pending.trigger = MANUAL
+            pending.new_session |= new_session
             if pending.delay is not None:
                 pending.delay.cancel()
         elif pending.trigger == AGENT:
@@ -253,21 +260,23 @@ class WakeEngine:
             "turns_used_today": await self.store.agent_turns_on(day, include_running=False),
         }
 
-    async def _batch(self, agent_id: str, manual: bool) -> tuple[list[Message], int | None]:
+    async def _unread(self, agent_id: str, after_id: int | None) -> UnreadBatch:
+        return await self.store.unread_batch(
+            agent_id,
+            after_id,
+            limit=self.config.limits.unread_message_limit,
+            first_page=self.config.limits.history_page_size,
+        )
+
+    async def _batch(self, agent_id: str, manual: bool) -> UnreadBatch:
         cursor = await self.store.get_cursor(agent_id)
-        page = self.config.limits.history_page_size
-        if cursor is None:
-            # First wake-up: give the agent the latest page as context.
-            batch = await self.store.messages_before(None, page)
-        else:
-            batch = await self.store.messages_after(cursor)
-        upto = batch[-1].id if batch else cursor
-        messages = [m for m in batch if m.author != agent_id]
-        if manual and not messages and cursor is not None:
+        batch = await self._unread(agent_id, cursor)
+        if manual and not batch.messages and cursor is not None:
             # Only revisit already-seen history; messages arriving now belong to the next batch.
+            page = self.config.limits.history_page_size
             recent = await self.store.messages_before(cursor + 1, page)
-            messages = [m for m in recent if m.author != agent_id]
-        return messages, upto
+            return replace(batch, messages=[m for m in recent if m.author != agent_id])
+        return batch
 
     async def _wake(self, agent: MemberConfig, pending: _PendingWake) -> None:
         minimum, maximum = self.config.limits.wake_delay_seconds
@@ -285,8 +294,8 @@ class WakeEngine:
             if pending.delay is not None and not pending.delay.cancelled():
                 pending.delay.result()
             queued = pending.trigger
-            messages, upto = await self._batch(agent.id, manual=queued == MANUAL)
-            if not messages and queued != MANUAL:
+            batch = await self._batch(agent.id, manual=queued == MANUAL)
+            if not batch.messages and queued != MANUAL:
                 return
             day = self._today()
             trigger = HUMAN if queued == MANUAL else queued
@@ -300,17 +309,16 @@ class WakeEngine:
                     return
                 turns_left = cap - used - 1
             run_id = await self.store.start_run(agent.id, trigger, day)
-            self._active[agent.id] = _ActiveRun(quiet=self._quiet)
+            self._active[agent.id] = _ActiveRun(quiet=self._quiet, new_session=pending.new_session)
 
-        await self._run(agent, run_id, trigger, messages, upto, turns_left)
+        await self._run(agent, run_id, trigger, batch, turns_left)
 
     async def _run(
         self,
         agent: MemberConfig,
         run_id: int,
         trigger: str,
-        messages: list[Message],
-        upto: int | None,
+        batch: UnreadBatch,
         turns_left: int | None,
     ) -> None:
         run = self._active[agent.id]
@@ -320,36 +328,49 @@ class WakeEngine:
         status = "error"
         error = None
         seen = None
+        messages = batch.messages
         timeout = agent.adapter.timeout_seconds if agent.adapter else 300
         try:
             deadline = asyncio.get_running_loop().time() + timeout
             persona = self._read_persona(agent)
-            prompt = build_prompt(self.config, agent, messages, persona, turns_left)
-            draft = await self._generate(agent, run_id, run, "generate", prompt, deadline)
-            incoming = await self.store.messages_after(upto or 0)
-            incoming = [message for message in incoming if message.author != agent.id]
+            initial_notice = self._record_skim(run, "generate", batch)
+            prompt = build_prompt(
+                self.config, agent, messages, persona, turns_left, skim_notice=initial_notice
+            )
+            previous = await self._load_session(agent, run)
+            final = await self._generate(agent, run_id, run, "generate", prompt, deadline)
+            await self._commit_session(agent.id, run, final, previous)
+            seen = batch.through
+            draft = await self._resolve_look(agent, run_id, final.text, prompt, seen, deadline)
+            incoming = await self._unread(agent.id, batch.through or 0)
             text = draft
-            if incoming:
+            if incoming.messages:
                 run.check_interruption()
-                run.rechecked_through = incoming[-1].id
-                prompt = build_recheck_prompt(self.config, incoming, draft)
-                decision = await self._generate(agent, run_id, run, "recheck", prompt, deadline)
-                if decision.strip() != SEND_MARKER:
+                notice = self._record_skim(run, "recheck", incoming)
+                prompt = build_recheck_prompt(
+                    self.config, incoming.messages, draft, skim_notice=notice
+                )
+                final = await self._generate(agent, run_id, run, "recheck", prompt, deadline)
+                seen = incoming.through
+                decision = await self._resolve_look(
+                    agent, run_id, final.text, prompt, seen, deadline, prior_draft=draft
+                )
+                if decision != SEND_MARKER:
                     text = decision
-                    messages = incoming
+                    messages = incoming.messages
 
             run.check_interruption()
             with run.trace.step("deliver") as step:
                 await self.store.save_run_trace(run_id, run.trace.dump())
                 counts_as_turn = await self._respond(agent, run_id, run, messages, text, step)
             status = "ok" if run.last_message else "pass"
-            seen = run.rechecked_through or upto
         except TimeoutError:
             status, error = "timeout", f"no reply within {timeout}s"
         except asyncio.CancelledError:
             if run.interruption == "stopped":
                 status = "stopped"
-                seen = upto
+                if seen is None:
+                    seen = batch.through
             else:
                 status, error = "interrupted", run.interruption or "lounge shut down"
         except Exception as exc:  # noqa: BLE001 - record failed runs and discard their drafts
@@ -367,7 +388,7 @@ class WakeEngine:
                 cost_usd=run.cost_usd,
                 error=error,
                 counts_as_turn=counts_as_turn,
-                seen_through=run.rechecked_through or (upto if run.last_message else seen),
+                seen_through=seen,
                 trace=run.trace.dump(finished=True),
             )
             if status != "ok":
@@ -383,6 +404,66 @@ class WakeEngine:
         if trigger == AGENT and counts_as_turn:
             async with self._schedule_lock:
                 self.hub.broadcast({"type": "limits", "limits": await self._limits_view(day)})
+
+    @staticmethod
+    def _record_skim(run: _ActiveRun, name: str, batch: UnreadBatch) -> str | None:
+        if batch.skipped is None:
+            return None
+        run.trace.skipped[name] = asdict(batch.skipped)
+        return batch.skipped.notice()
+
+    async def _load_session(self, agent: MemberConfig, run: _ActiveRun) -> str | None:
+        if not isinstance(self.adapters[agent.id], SessionAdapter):
+            return None
+        stored = await self.store.agent_session(agent.id)
+        previous = stored[0] if stored else getattr(agent.adapter, "session_id", None)
+        if not run.new_session:
+            if previous is None:
+                raise AdapterError("no current session; an initial session ID is required")
+            run.session_id = previous
+        return previous
+
+    async def _commit_session(
+        self, agent_id: str, run: _ActiveRun, final: Final, previous: str | None
+    ) -> None:
+        if not isinstance(self.adapters[agent_id], SessionAdapter):
+            return
+        session_id = final.session_id if run.new_session else run.session_id
+        if not session_id or (run.new_session and session_id == previous):
+            raise AdapterError("adapter did not return a new session ID")
+        run.check_interruption()
+        await self.store.set_agent_session(agent_id, session_id, fallback=previous)
+        run.session_id = session_id
+
+    async def _resolve_look(
+        self,
+        agent: MemberConfig,
+        run_id: int,
+        text: str,
+        context: str,
+        through: int | None,
+        deadline: float,
+        *,
+        prior_draft: str | None = None,
+    ) -> str:
+        run = self._active[agent.id]
+        clean, target = parse_look(text)
+        if target is None or run.trace.look is not None:
+            return clean
+        run.trace.look = {"message_id": target, "found": False}
+        history = await self.store.messages_around(target, through or 0)
+        run.trace.look["found"] = bool(history)
+        keep_prior = prior_draft is not None and clean in ("", SEND_MARKER)
+        draft = prior_draft if keep_prior else clean
+        assert draft is not None
+        prompt = build_look_prompt(self.config, target, history, draft)
+        if not isinstance(self.adapters[agent.id], SessionAdapter):
+            prompt = f"{context}\n\n{prompt}"
+        final = await self._generate(agent, run_id, run, "look", prompt, deadline)
+        revised, _ = parse_look(final.text)
+        if revised == SEND_MARKER:
+            return SEND_MARKER if keep_prior else draft
+        return revised
 
     async def _respond(
         self,
@@ -456,22 +537,22 @@ class WakeEngine:
         name: str,
         prompt: str,
         deadline: float,
-    ) -> str:
+    ) -> Final:
         self.hub.set_activity(agent.id, "thinking")
         with run.trace.step(name, prompt) as step:
             await self.store.save_run_trace(run_id, run.trace.dump())
             run.check_interruption()
             try:
-                final = await run.wait_for(self._stream(agent.id, prompt, deadline, step))
+                final = await run.wait_for(self._stream(agent.id, run, prompt, deadline, step))
                 if final.cost_is_cumulative:
                     step.cumulative_cost_usd = final.cost_usd
                 else:
                     step.data["cost_usd"] = final.cost_usd
-                return final.text
+                return final
             finally:
                 if (total := step.cumulative_cost_usd) is not None:
                     step.data["reported_total_cost_usd"] = total
-                    session_id = step.session_id or getattr(agent.adapter, "session_id", None)
+                    session_id = step.session_id or run.session_id
                     if session_id is not None:
                         step.data["cost_usd"] = await self.store.claude_cost_delta(
                             session_id, total
@@ -479,12 +560,20 @@ class WakeEngine:
                 if (cost := step.data["cost_usd"]) is not None:
                     run.cost_usd = round((run.cost_usd or 0) + cost, 6)
 
-    async def _stream(self, agent_id: str, prompt: str, deadline: float, step: TraceStep) -> Final:
+    async def _stream(
+        self, agent_id: str, run: _ActiveRun, prompt: str, deadline: float, step: TraceStep
+    ) -> Final:
         final = None
         markers = MarkerFilter()
         started = False
+        adapter = self.adapters[agent_id]
+        events = (
+            adapter.run_session(prompt, run.session_id)
+            if isinstance(adapter, SessionAdapter)
+            else adapter.run(prompt)
+        )
         async with asyncio.timeout_at(deadline):
-            async for event in self.adapters[agent_id].run(prompt):
+            async for event in events:
                 if isinstance(event, Delta):
                     if not started and markers.feed(event.text).strip():
                         started = True

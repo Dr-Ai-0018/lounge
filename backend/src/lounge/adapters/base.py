@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from math import isfinite
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 
 @dataclass(frozen=True)
@@ -24,6 +24,7 @@ class Final:
     # True when cost_usd is the session's running total rather than this run's spend
     # (Claude Code reports the cumulative cost of a resumed session).
     cost_is_cumulative: bool = False
+    session_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -67,4 +68,11 @@ class Adapter(Protocol):
         The caller enforces the timeout by cancelling the iteration; implementations must
         clean up (kill subprocesses) when cancelled.
         """
+        ...
+
+
+@runtime_checkable
+class SessionAdapter(Adapter, Protocol):
+    def run_session(self, prompt: str, session_id: str | None) -> AsyncIterator[AdapterEvent]:
+        """Resume the given ID, or open a session when it is None and return its ID in Final."""
         ...
