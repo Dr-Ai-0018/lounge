@@ -172,6 +172,9 @@ export function createRoomStore() {
       case 'schedule.updated':
         state.schedule = event.schedule
         break
+      case 'member.updated':
+        state.members = state.members.map((item) => item.id === event.member.id ? event.member : item)
+        break
       case 'presence':
         state.online = event.online
         break

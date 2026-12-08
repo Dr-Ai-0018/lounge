@@ -4,7 +4,11 @@ export interface Member {
   display_name: string
   kind: 'human' | 'agent'
   color?: string | null
+  /** A chosen picture or emoji; null or missing shows the initials. */
+  avatar?: Avatar | null
 }
+
+export type Avatar = { type: 'image', url: string } | { type: 'emoji', emoji: string }
 
 export interface Room {
   name: string
@@ -125,6 +129,10 @@ export type ServerEvent =
       schedule: Record<string, ScheduleEntry>
     }
   | {
+      type: 'member.updated'
+      member: Member
+    }
+  | {
       type: 'presence'
       online: string[]
     }
@@ -219,6 +227,13 @@ function member(value: unknown): value is Member {
     && typeof value.display_name === 'string'
     && (value.kind === 'human' || value.kind === 'agent')
     && (value.color == null || typeof value.color === 'string')
+    && (value.avatar == null || avatar(value.avatar))
+}
+
+function avatar(value: unknown): value is Avatar {
+  return object(value) && (
+    (value.type === 'image' && typeof value.url === 'string' && value.url.startsWith('/avatars/'))
+    || (value.type === 'emoji' && typeof value.emoji === 'string' && value.emoji.length > 0))
 }
 
 function room(value: unknown): value is Room {
@@ -280,6 +295,9 @@ export function parseServerEvent(raw: string): ServerEvent | null {
       break
     case 'schedule.updated':
       if (!schedule(value.schedule)) return null
+      break
+    case 'member.updated':
+      if (!member(value.member)) return null
       break
     case 'presence':
       if (!strings(value.online)) return null

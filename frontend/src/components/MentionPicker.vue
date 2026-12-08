@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import MemberAvatar from './MemberAvatar.vue'
 import { watch } from 'vue'
 import type { Member } from '../lib/protocol'
-import { initials, memberColor } from '../lib/presentation'
+import { memberColor } from '../lib/presentation'
 
 const props = defineProps<{
   members: Member[]
@@ -32,7 +33,7 @@ watch(() => props.selected, () => {
         @mousemove="emit('select', index)"
         @click="emit('choose', member)"
       >
-        <span class="avatar" aria-hidden="true">{{ initials(member.display_name) }}</span>
+        <MemberAvatar :member="member" />
         <span class="mention-member"><strong>{{ member.display_name }}</strong><small>@{{ member.id }}</small></span>
         <span v-if="member.kind === 'agent'" class="mention-kind">AI</span>
       </li>

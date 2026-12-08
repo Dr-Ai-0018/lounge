@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import MemberAvatar from './MemberAvatar.vue'
 import { computed, ref } from 'vue'
 import type { RoomStore } from '../stores/room'
 import type { Member } from '../lib/protocol'
-import { initials, memberColor, money, presence } from '../lib/presentation'
+import { memberColor, money, presence } from '../lib/presentation'
 import { useOverlay } from '../lib/overlay'
 import SkyWindow from './SkyWindow.vue'
 
@@ -72,7 +73,7 @@ useOverlay(() => props.open, el, () => emit('close'))
               @click="emit('select', member.id)"
             >
               <span class="avatar-wrap">
-                <span class="avatar" aria-hidden="true">{{ initials(member.display_name) }}</span>
+                <MemberAvatar :member="member" />
                 <span v-if="member.kind === 'human'" class="status-dot" aria-hidden="true" />
               </span>
               <span class="member-row-text">
@@ -106,7 +107,7 @@ useOverlay(() => props.open, el, () => emit('close'))
 
     <div class="side-foot">
       <button v-if="me" class="side-footer" :class="{ active: selected === me.id }" :style="{ '--member-color': memberColor(me) }" @click="emit('select', me.id)">
-        <span class="avatar" aria-hidden="true">{{ initials(me.display_name) }}</span>
+        <MemberAvatar :member="me" />
         <span class="member-row-text">
           <strong>{{ me.display_name }}</strong>
           <small>{{ room.state.connection === 'connected' ? '在客厅里' : '正在回来…' }}</small>
