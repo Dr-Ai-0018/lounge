@@ -8,6 +8,7 @@ import pytest
 from lounge import store as store_module
 from lounge.adapters import AdapterError, Final
 from lounge.chat import ChatService
+from lounge.cli import main
 from lounge.config import LoungeConfig, MemoryConfig
 from lounge.hub import Hub
 from lounge.store import Store
@@ -16,22 +17,21 @@ from lounge.wake.memory import MemoryError_, parse_update, publish_memory, read_
 
 
 def test_memory_budget_and_backups(tmp_path):
-    config = MemoryConfig(dir=tmp_path, budget_tokens=52)
+    config = MemoryConfig(dir=tmp_path, budget_tokens=22)
     people = tmp_path / "people.md"
     people.write_text("我记得 #1\n", encoding="utf-8")
     before = read_memory(config)
     day = date(2026, 1, 16)
-    kwargs = {"fallback_persona": "我是我。"}
-    with pytest.raises(MemoryError_, match="400 token"):
-        publish_memory(config, day, before, {"lore": "灯" * 134}, **kwargs)
+    with pytest.raises(MemoryError_, match="300 token"):
+        publish_memory(config, day, before, {"lore": "灯" * 301})
     with pytest.raises(MemoryError_, match="package"):
-        publish_memory(config, day, before, {"lore": "灯" * 15}, **kwargs)
+        publish_memory(config, day, before, {"lore": "灯" * 15})
     assert not (tmp_path / ".backups").exists()
     assert read_memory(config) == before
     for day_dir in ("2026-01-02", "2026-01-03"):
         (tmp_path / ".backups" / day_dir).mkdir(parents=True)
 
-    publish_memory(config, day, before, {"people": "我还记得 #2\n"}, **kwargs)
+    publish_memory(config, day, before, {"people": "我还记得 #2\n"})
     assert people.read_text(encoding="utf-8") == "我还记得 #2\n"
     assert sorted(path.name for path in (tmp_path / ".backups").iterdir()) == [
         "2026-01-03",
@@ -40,8 +40,8 @@ def test_memory_budget_and_backups(tmp_path):
     backup = tmp_path / ".backups" / day.isoformat() / "people.md"
     assert backup.read_text(encoding="utf-8") == before["people"]
     with pytest.raises(MemoryError_, match="changed"):
-        publish_memory(config, day, before, {"people": ""}, **kwargs)
-    publish_memory(config, day, read_memory(config), {"people": ""}, **kwargs)
+        publish_memory(config, day, before, {"people": ""})
+    publish_memory(config, day, read_memory(config), {"people": ""})
     assert people.read_text(encoding="utf-8") == ""
     assert backup.read_text(encoding="utf-8") == before["people"]
 
@@ -85,10 +85,61 @@ def test_failed_publication_restores_files_already_replaced(tmp_path, monkeypatc
             day,
             original,
             {"people": "我改了 #2\n", "lore": "我记得小灯 #3\n"},
-            fallback_persona="我是我。",
         )
     assert read_memory(config) == original
     assert (tmp_path / ".backups" / day.isoformat() / "people.md").exists()
+
+
+def test_mixed_script_estimate_and_persona_excluded_from_editable_budget(tmp_path):
+    config = MemoryConfig(dir=tmp_path, budget_tokens=404)
+    persona = "灯" * 1000
+    (tmp_path / "persona.md").write_text(persona, encoding="utf-8")
+    original = read_memory(config)
+    day = date(2026, 1, 16)
+    note = "友𠀀かな한。" + "灯" * 392 + "abc猫"
+    publish_memory(config, day, original, {"people": note})
+    assert read_memory(config) == {"persona": persona, "people": note}
+    with pytest.raises(MemoryError_, match="400 token"):
+        publish_memory(config, day, read_memory(config), {"people": note + "d"})
+
+
+@pytest.mark.parametrize("source", ["persona.md", "persona_file"])
+def test_check_reports_persona_byte_limit(tmp_path, capsys, source):
+    config = tmp_path / "lounge.toml"
+    config.write_text(
+        """
+[[members]]
+id = "person"
+display_name = "Person"
+kind = "human"
+
+[[members]]
+id = "reader"
+display_name = "Reader"
+kind = "agent"
+"""
+        + ('persona_file = "fallback.md"\n' if source == "persona_file" else "")
+        + """
+[members.adapter]
+type = "command"
+argv = ["true"]
+
+[members.memory]
+dir = "."
+""",
+        encoding="utf-8",
+    )
+    persona = tmp_path / ("fallback.md" if source == "persona_file" else source)
+    args = ["--config", str(config), "check"]
+    persona.write_text("灯" * 1000, encoding="utf-8")
+    assert main(args) == 0
+    persona.write_text("灯" * 1000 + "x", encoding="utf-8")
+    assert main(args) == 2
+    assert f"member reader: {source} exceeds its 3000 byte limit" in capsys.readouterr().err
+    persona.unlink()
+    persona.mkdir()
+    assert main(args) == 2
+    assert f"member reader: {source} must be a regular file" in capsys.readouterr().err
 
 
 def test_daily_wake_and_bedtime_across_midnight(tmp_path, monkeypatch):

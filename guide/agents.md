@@ -155,8 +155,12 @@ With idle consolidation enabled, if the member spoke since its last consolidatio
 the old session, the new session's first prompt includes a bounded excerpt of that
 conversation. The first output line proposes a private memory update and the remaining
 text is the chat draft. This saves a separate request to resume the cold session.
-Lounge validates and backs up the notes before swapping the current ID. If the
-generation or validation fails, the old session and unread cursor stay in place.
+Lounge validates and backs up the notes before swapping the current ID. A failed
+memory read is recorded in the wake trace and server log, and the new session
+opens with chat context alone. A rejected notes update still allows a well-formed
+chat reply to go out. In either case the memory checkpoint stays in place so the
+missed messages can be included in a later consolidation. A failed generation or
+missing reply format leaves the old session and unread cursor in place.
 Manual consolidation remains available for the current idle session using today's
 room date. It runs under the same session lock and advances the consolidation
 checkpoint without advancing the unread cursor.

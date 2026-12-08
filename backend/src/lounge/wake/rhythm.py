@@ -17,7 +17,7 @@ from .memory import (
     parse_update,
     publish_memory,
     read_memory,
-    validate_memory,
+    read_persona_file,
 )
 from .prompt import (
     build_bedtime_prompt,
@@ -26,18 +26,9 @@ from .prompt import (
     build_idle_context,
     build_prompt,
 )
+from .trace import RunTrace
 
 log = logging.getLogger(__name__)
-
-
-def read_persona(agent: MemberConfig) -> str | None:
-    if agent.persona_file is None:
-        return None
-    try:
-        return agent.persona_file.read_text(encoding="utf-8")
-    except OSError as exc:
-        log.warning("cannot read persona for %s: %s", agent.id, exc)
-        return None
 
 
 @dataclass(frozen=True)
@@ -55,7 +46,6 @@ class MemorySnapshot:
             day,
             self.original,
             parse_update(text),
-            fallback_persona=self.persona,
         )
 
 
@@ -68,13 +58,15 @@ class SessionMemory:
     def _midnight(self, day: date) -> str:
         return datetime.combine(day, time.min, self._tz).isoformat()
 
-    async def daily_context(self, agent: MemberConfig, today: date) -> tuple[str, list[Message]]:
+    async def daily_context(
+        self, today: date, snapshot: MemorySnapshot | None
+    ) -> tuple[str, list[Message]]:
         yesterday = await self.store.messages_in_day(
             self._midnight(today - timedelta(days=1)), self._midnight(today), 20
         )
         yesterday = await self.store.with_reply_previews(yesterday)
-        snapshot = await self._memory_snapshot(agent)
-        return build_day_context(self.config, snapshot.packet(), yesterday), yesterday
+        packet = snapshot.packet() if snapshot else ""
+        return build_day_context(self.config, packet, yesterday), yesterday
 
     async def consolidate(self, agent: MemberConfig, day: date, adapter: SessionAdapter) -> str:
         if agent.rhythm.session == "idle":
@@ -144,17 +136,25 @@ class SessionMemory:
             await self.store.claude_cost_delta(session_id, final.cost_usd)
         await snapshot.publish(agent.memory, day, final.text)
 
-    def _memory_persona(self, agent: MemberConfig, sections: dict[str, str]) -> str:
-        if "persona" in sections:
-            return sections["persona"]
-        return read_persona(agent) or f"我是{agent.display_name}。"
+    @staticmethod
+    def _read_snapshot(agent: MemberConfig) -> MemorySnapshot:
+        assert agent.memory
+        original = read_memory(agent.memory)
+        persona = original.get("persona")
+        if persona is None:
+            persona = read_persona_file(agent) or f"我是{agent.display_name}。"
+        return MemorySnapshot(original, persona)
 
     async def _memory_snapshot(self, agent: MemberConfig) -> MemorySnapshot:
-        assert agent.memory
-        original = await asyncio.to_thread(read_memory, agent.memory)
-        persona = self._memory_persona(agent, original)
-        validate_memory(agent.memory, {"persona": persona} | original)
-        return MemorySnapshot(original, persona)
+        return await asyncio.to_thread(self._read_snapshot, agent)
+
+    async def wake_snapshot(self, agent: MemberConfig, trace: RunTrace) -> MemorySnapshot | None:
+        try:
+            with trace.step("memory_read"):
+                return await self._memory_snapshot(agent)
+        except (MemoryError_, OSError) as exc:
+            log.warning("memory read for %s failed: %s", agent.id, trace.error_text(str(exc)))
+            return None
 
     async def _idle_excerpt(
         self, agent_id: str, through: int
@@ -180,14 +180,16 @@ class SessionMemory:
         batch: UnreadBatch,
         turns_left: int | None,
         skim_notice: str | None,
+        snapshot: MemorySnapshot | None,
     ) -> tuple[str, MemorySnapshot | None, set[int]]:
         assert agent.memory
-        snapshot = await self._memory_snapshot(agent)
         through = batch.through or 0
         cursor = await self.store.get_cursor(agent.id) or 0
         shown = {message.id for message in batch.messages}
         old, own = (
-            await self._idle_excerpt(agent.id, through) if agent.rhythm.consolidate else ([], [])
+            await self._idle_excerpt(agent.id, through)
+            if snapshot is not None and agent.rhythm.consolidate
+            else ([], [])
         )
         old_ids = {message.id for message in old}
         recent = [
@@ -200,7 +202,8 @@ class SessionMemory:
         old = [message for message in old if message.id not in shown]
         recent = await self.store.with_reply_previews(recent)
         messages = await self.store.with_reply_previews(batch.messages)
-        first = build_idle_context(self.config, snapshot.packet(), recent, idle_minutes)
+        packet = snapshot.packet() if snapshot else ""
+        first = build_idle_context(self.config, packet, recent, idle_minutes)
         prompt = build_prompt(
             self.config,
             agent,

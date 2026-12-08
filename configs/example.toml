@@ -33,7 +33,7 @@ id = "willow"
 display_name = "Willow"
 kind = "agent"
 color = "#a855f7"
-persona_file = "personas/willow.md"   # optional; extra instructions for this agent
+# persona_file = "personas/willow.md"  # optional; create this file before enabling
 
 [members.adapter]
 type = "claude_cli"

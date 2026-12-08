@@ -33,7 +33,7 @@ from ..config import SKIM_RECENT_MESSAGES, LoungeConfig, MemberConfig
 from ..hub import Hub
 from ..store import Message, Store, UnreadBatch
 from .bubbles import split_bubbles
-from .memory import MemoryError_
+from .memory import MemoryError_, read_persona_file
 from .prompt import (
     SEND_MARKER,
     SLEEP_MARKER,
@@ -46,7 +46,7 @@ from .prompt import (
     parse_reply,
     parse_reply_target,
 )
-from .rhythm import MemorySnapshot, SessionMemory, read_persona
+from .rhythm import MemorySnapshot, SessionMemory
 from .schedule import DailySchedule
 from .schedule_jitter import JitteredSchedule, Morning
 from .trace import RunTrace, TraceStep
@@ -567,13 +567,21 @@ class WakeEngine:
             previous = await self._load_session(agent, run)
             initial_notice = self._record_skim(run, "generate", batch)
             memory = None
+            memory_through = None
             if run.new_session and agent.rhythm.session == "idle":
+                snapshot = await self._memory.wake_snapshot(agent, run.trace)
                 prompt, memory, run.visible_message_ids = await self._memory.idle_prompt(
-                    agent, run.idle_minutes, batch, turns_left, initial_notice
+                    agent, run.idle_minutes, batch, turns_left, initial_notice, snapshot
                 )
+                if snapshot is not None:
+                    memory_through = batch.through or 0
             else:
                 prompt = await self._wake_prompt(
-                    agent, run, messages, turns_left, skim_notice=initial_notice
+                    agent,
+                    run,
+                    messages,
+                    turns_left,
+                    skim_notice=initial_notice,
                 )
             schedule = self._schedules.get(agent.id)
             jittered = self._jittered.get(agent.id)
@@ -598,7 +606,7 @@ class WakeEngine:
                 deadline,
                 private_memory=memory is not None,
             )
-            final = await self._commit_session(agent, run, final, previous, batch.through, memory)
+            final = await self._commit_session(agent, run, final, previous, memory_through, memory)
             seen = batch.through
             draft = await self._resolve_look(agent, run_id, final.text, prompt, seen, deadline)
             text = draft
@@ -701,7 +709,7 @@ class WakeEngine:
         run: _ActiveRun,
         final: Final,
         previous: str | None,
-        through: int | None,
+        memory_through: int | None,
         memory: MemorySnapshot | None,
     ) -> Final:
         if not isinstance(self.adapters[agent.id], SessionAdapter):
@@ -710,9 +718,6 @@ class WakeEngine:
         if not session_id or (run.new_session and session_id == previous):
             raise AdapterError("adapter did not return a new session ID")
         run.check_interruption()
-        memory_through = None
-        if run.new_session and agent.rhythm.session == "idle":
-            memory_through = through or 0
         if memory is not None:
             assert agent.memory and run.day
             parts = _split_memory_reply(final.text)
@@ -724,7 +729,7 @@ class WakeEngine:
             try:
                 with run.trace.step("memory"):
                     await memory.publish(agent.memory, date.fromisoformat(run.day), notes)
-            except MemoryError_ as exc:
+            except (MemoryError_, OSError) as exc:
                 log.warning(
                     "memory update for %s rejected: %s", agent.id, run.trace.error_text(str(exc))
                 )
@@ -973,13 +978,24 @@ class WakeEngine:
         )
         if agent.memory is not None and (run.new_session or not session_adapter):
             assert run.day is not None
-            first, yesterday = await self._memory.daily_context(agent, date.fromisoformat(run.day))
+            snapshot = await self._memory.wake_snapshot(agent, run.trace)
+            first, yesterday = await self._memory.daily_context(
+                date.fromisoformat(run.day), snapshot
+            )
             recap_ids = {message.id for message in yesterday}
             run.visible_message_ids.update(recap_ids)
             messages = [message for message in messages if message.id not in recap_ids]
         run.visible_message_ids.update(message.id for message in messages)
         messages = await self.store.with_reply_previews(messages)
-        persona = read_persona(agent) if not continuing and first is None else None
+        persona = None
+        if not continuing and first is None and agent.persona_file is not None:
+            try:
+                with run.trace.step("persona_read"):
+                    persona = await asyncio.to_thread(read_persona_file, agent)
+            except (MemoryError_, OSError) as exc:
+                log.warning(
+                    "persona read for %s failed: %s", agent.id, run.trace.error_text(str(exc))
+                )
         return build_prompt(
             self.config,
             agent,

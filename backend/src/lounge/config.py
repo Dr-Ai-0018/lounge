@@ -147,7 +147,7 @@ AdapterConfig = Annotated[
 
 class MemoryConfig(_Strict):
     dir: Path
-    budget_tokens: int = Field(2750, ge=1, strict=True)
+    budget_tokens: int = Field(1700, ge=1, strict=True)
 
 
 class RhythmConfig(_Strict):

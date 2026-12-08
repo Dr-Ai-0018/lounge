@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from lounge.cli import main
 from lounge.config import ConfigError, load_config
 
 REPO = Path(__file__).resolve().parents[2]
@@ -21,7 +22,7 @@ def test_example_config_is_valid():
     assert cfg.human.id == "alex"
     assert [a.id for a in cfg.agents] == ["willow", "rowan"]
     assert cfg.server.data_dir == (REPO / "data").resolve()
-    assert cfg.member("willow").persona_file == REPO / "configs" / "personas" / "willow.md"
+    assert main(["--config", str(EXAMPLE), "check"]) == 0
 
 
 def test_missing_file_is_reported(tmp_path):
