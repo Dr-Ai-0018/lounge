@@ -82,10 +82,6 @@
   box-shadow: none;
 }
 
-.draft .bubble {
-  background: color-mix(in srgb, var(--bubble) 70%, transparent);
-}
-
 /* Jumping to a quoted message: the bubble glows like a lamp turned up, then settles. */
 .message-row.active .bubble {
   animation: lamp-flash 1.4s ease-out both;
@@ -457,30 +453,6 @@
 .own .mention {
   background: color-mix(in srgb, var(--own-text) 9%, transparent);
   color: inherit;
-}
-
-/* A soft caret at the end of a streaming reply. */
-.draft .md > p:last-child::after,
-.draft .md > :is(ul, ol):last-child > li:last-child::after,
-.draft .md > blockquote:last-child > :last-child::after {
-  content: "";
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  margin-left: 4px;
-  border-radius: 50%;
-  background: var(--accent-strong);
-  vertical-align: middle;
-}
-
-.can-animate.draft .md > p:last-child::after,
-.can-animate.draft .md > :is(ul, ol):last-child > li:last-child::after,
-.can-animate.draft .md > blockquote:last-child > :last-child::after {
-  animation: caret-breathe 1.2s ease-in-out infinite;
-}
-
-@keyframes caret-breathe {
-  50% { opacity: 0.25; }
 }
 
 @media (max-width: 600px) {

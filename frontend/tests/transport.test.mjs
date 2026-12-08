@@ -30,18 +30,9 @@ const protocol = load('protocol')
 
 test('wire validation accepts engine numeric run ids and nullable colors/client ids', () => {
   const parse = (event) => protocol.parseServerEvent(JSON.stringify(event))
-  assert.equal(parse({
-    type: 'message.delta',
-    run_id: 42,
-    author: 'willow',
-    text: 'hello',
-  }).run_id, 42)
-  assert.equal(parse({
-    type: 'message.delta',
-    run_id: {},
-    author: 'willow',
-    text: 'hello',
-  }), null)
+  assert.equal(parse({ type: 'message.discarded', run_id: 42, author: 'willow' }).run_id, 42)
+  assert.equal(parse({ type: 'message.discarded', run_id: {}, author: 'willow' }), null)
+  assert.equal(parse({ type: 'message.delta', run_id: 42, author: 'willow', text: 'hello' }), null)
   assert.equal(parse({
     type: 'error',
     code: 'rejected',

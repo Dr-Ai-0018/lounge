@@ -93,12 +93,6 @@ export type ServerEvent =
       run_id?: RunId
     }
   | {
-      type: 'message.delta'
-      run_id: RunId
-      author: string
-      text: string
-    }
-  | {
       type: 'message.discarded'
       run_id: RunId
       author: string
@@ -264,10 +258,6 @@ export function parseServerEvent(raw: string): ServerEvent | null {
       if (!message(value.message)
         || (value.client_id != null && typeof value.client_id !== 'string')
         || (value.run_id !== undefined && !runId(value.run_id))) return null
-      break
-    case 'message.delta':
-      if (!runId(value.run_id) || typeof value.author !== 'string'
-        || typeof value.text !== 'string') return null
       break
     case 'message.discarded':
       if (!runId(value.run_id) || typeof value.author !== 'string') return null

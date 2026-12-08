@@ -7,7 +7,6 @@ import type { ConnectionState } from '../lib/socket'
 export interface ChatRow extends Omit<Message, 'id'> {
   id: number | null
   key: string
-  draft?: boolean
   run_id?: RunId
   client_id?: string
   delivery?: 'queued' | 'sending' | 'failed'
@@ -35,7 +34,6 @@ export function createRoomStore() {
     notice: '',
     messages: [] as Message[],
     pending: [] as ChatRow[],
-    drafts: [] as ChatRow[],
     hasMore: false,
     loadingHistory: false,
     error: '',
@@ -43,7 +41,7 @@ export function createRoomStore() {
     historyVersion: 0,
     replyTo: null as Message | null,
   })
-  // A confirmed message keeps the key of the draft or pending row it replaces, so the list
+  // A confirmed message keeps the key of the pending row it replaces, so the list
   // patches the same element in place instead of removing one bubble and adding another.
   const aliases = reactive(new Map<number, string>())
   // Rows that arrived with a snapshot or history page appear without an entrance animation.
@@ -138,7 +136,6 @@ export function createRoomStore() {
         settle(event.messages)
         state.messages = unique(event.messages)
         state.hasMore = event.has_more
-        state.drafts = []
         state.error = ''
         state.loaded = true
         finishHistory()
@@ -147,34 +144,13 @@ export function createRoomStore() {
       }
       case 'message.created': {
         const replaced = state.pending.find((item) => event.client_id && item.client_id === event.client_id)
-          ?? state.drafts.find((item) => event.run_id !== undefined && item.run_id === event.run_id)
         if (replaced) aliases.set(event.message.id, replaced.key)
         clearAcknowledgement(event.client_id ?? undefined)
         state.pending = state.pending.filter((item) => item.client_id !== event.client_id)
-        if (event.run_id !== undefined) {
-          state.drafts = state.drafts.filter((item) => item.run_id !== event.run_id)
-        }
         state.messages = unique([...state.messages, event.message])
         break
       }
-      case 'message.delta': {
-        const draft = state.drafts.find((item) => item.run_id === event.run_id)
-        if (draft) draft.body += event.text
-        else state.drafts.push({
-          key: `draft-${typeof event.run_id}-${event.run_id}`,
-          id: null,
-          author: event.author,
-          body: event.text,
-          reply_to: null,
-          created_at: new Date().toISOString(),
-          meta: {},
-          draft: true,
-          run_id: event.run_id,
-        })
-        break
-      }
       case 'message.discarded':
-        state.drafts = state.drafts.filter((item) => item.run_id !== event.run_id)
         if (event.reason === 'stopped') notify(`已让${member(event.author).display_name}停下`)
         break
       case 'agent.stats':
@@ -233,15 +209,14 @@ export function createRoomStore() {
   }
 
   // Order never compares timestamps from different clocks: stored messages follow server ids,
-  // then this browser's unconfirmed messages, then streaming drafts in arrival order. A
-  // browser clock running behind the server would otherwise slot drafts above newer messages.
+  // then this browser's unconfirmed messages. A browser clock running behind the server would
+  // otherwise slot pending rows above newer messages.
   const rows = computed<ChatRow[]>(() => [
     ...state.messages.map((message) => ({
       ...message,
       key: keyOf(message),
     })),
     ...state.pending,
-    ...state.drafts,
   ])
   const roomName = computed(() => state.room?.name.trim() || '客厅')
   const memberMap = computed(() => new Map(state.members.map((member) => [member.id, member])))

@@ -91,11 +91,11 @@ test('timeline groups consecutive messages and breaks on gaps, authors and syste
   ])
 })
 
-test('imported history is framed and drafts follow without their own time separator', () => {
-  const draft = { key: 'd', id: null, author: 'willow', created_at: T(-600), meta: {} }
+test('imported history is framed and pending rows follow without their own time separator', () => {
+  const pending = { key: 'd', id: null, author: 'willow', created_at: T(-600), meta: {} }
   const items = timeline.buildTimeline([
     row(1, 'alex', 0, { imported: true }), row(2, 'alex', 1, { imported: true }),
-    row(3, 'alex', 2), draft,
+    row(3, 'alex', 2), pending,
   ], text, (id) => id)
   assert.deepEqual(kinds(items), ['IMPORT', 'time', '1:first', '2:last', 'MOVED IN', '3:single', 'd:single'])
 })
@@ -108,25 +108,9 @@ test('time labels say today, yesterday, a date, or a dated year', () => {
   assert.equal(timeline.timeLabel(new Date(2025, 11, 1, 21, 0), now), '2025年12月1日 21:00')
 })
 
-test('streaming tails hide markup that is not closed yet', () => {
-  assert.equal(markdown.tidyPartial('hello **wor'), 'hello ')
-  assert.equal(markdown.tidyPartial('hello **world**'), 'hello **world**')
-  assert.equal(markdown.tidyPartial('run `ls'), 'run ')
-  assert.equal(markdown.tidyPartial('list:\n\n-'), 'list:\n\n')
-  assert.equal(markdown.tidyPartial('done\n``'), 'done\n')
-  assert.equal(markdown.tidyPartial('```js\nconst a = `x'), '```js\nconst a = `x')
-  assert.equal(markdown.tidyPartial('```js\nx\n``'), '```js\nx\n')
-  assert.equal(markdown.tidyPartial('```js\nx\n```'), '```js\nx\n```')
-})
-
 test('a new local day always starts a separator, and trailing imported history is closed', () => {
   const late = { key: 'a', id: 1, author: 'alex', created_at: new Date(2026, 0, 1, 23, 59).toISOString(), meta: { imported: true } }
   const early = { key: 'b', id: 2, author: 'alex', created_at: new Date(2026, 0, 2, 0, 1).toISOString(), meta: { imported: true } }
   assert.deepEqual(kinds(timeline.buildTimeline([late, early], text, (id) => id)), ['IMPORT', 'time', 'a:single', 'time', 'b:single', 'MOVED IN'])
 })
 
-test('bold markers inside inline code or escaped do not hide the rest of a streaming reply', () => {
-  assert.equal(markdown.tidyPartial('value `a ** b` after'), 'value `a ** b` after')
-  assert.equal(markdown.tidyPartial('2 \\*\\* 3 then **bo'), '2 \\*\\* 3 then ')
-  assert.equal(markdown.tidyPartial('run `ls **'), 'run ')
-})

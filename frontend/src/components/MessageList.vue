@@ -15,10 +15,8 @@ const unread = ref(0)
 const unreadFrom = ref<number | null>(null)
 const notice = ref('')
 const activeId = ref<number | null>(null)
-const visible = ref(new Set<string>())
 const pageVisible = ref(!document.hidden)
 let highlightTimer: ReturnType<typeof setTimeout> | undefined
-let observer: IntersectionObserver | undefined
 let resize: ResizeObserver | undefined
 const rows = computed(() => props.room.rows.value)
 
@@ -107,12 +105,6 @@ watch(() => props.room.state.snapshotVersion, () => {
   unreadFrom.value = null
 })
 
-function observeDrafts() {
-  observer?.disconnect()
-  visible.value = new Set()
-  for (const node of content.value?.querySelectorAll('.draft') ?? []) observer?.observe(node)
-}
-
 function onVisibility() {
   pageVisible.value = !document.hidden
   if (pageVisible.value && nearBottom.value) unread.value = 0
@@ -123,23 +115,8 @@ watch(content, (element, old) => {
   if (element) resize?.observe(element)
 })
 
-watch(() => rows.value.filter((row) => row.draft).map((row) => row.key).join(','), async () => {
-  await nextTick()
-  observeDrafts()
-})
-
 onMounted(() => {
-  observer = new IntersectionObserver((entries) => {
-    const next = new Set(visible.value)
-    for (const entry of entries) {
-      const key = (entry.target as HTMLElement).dataset.messageKey!
-      if (entry.isIntersecting) next.add(key)
-      else next.delete(key)
-    }
-    visible.value = next
-  }, { root: scroller.value })
-  observeDrafts()
-  // Follow the bottom while the viewport resizes or content grows (streamed text being revealed).
+  // Follow the bottom while the viewport resizes or content grows.
   resize = new ResizeObserver(() => { if (nearBottom.value) goBottom() })
   if (scroller.value) resize.observe(scroller.value)
   if (content.value) resize.observe(content.value)
@@ -148,7 +125,6 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  observer?.disconnect()
   resize?.disconnect()
   clearTimeout(highlightTimer)
   document.removeEventListener('visibilitychange', onVisibility)
@@ -230,7 +206,6 @@ defineExpose({ goBottom })
             :room="room"
             :position="item.position"
             :active="activeId === item.row.id && item.row.id !== null"
-            :animate="pageVisible && visible.has(item.row.key)"
             @reply="emit('reply', $event)"
             @jump="jump"
           />

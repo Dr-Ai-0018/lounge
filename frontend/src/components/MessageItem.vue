@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { initials, memberColor, summary } from '../lib/presentation'
 import { renderMarkdown } from '../lib/markdown'
 import type { GroupPosition } from '../lib/timeline'
@@ -12,7 +12,6 @@ const props = defineProps<{
   room: RoomStore
   position: GroupPosition
   active: boolean
-  animate: boolean
 }>()
 const emit = defineEmits<{
   reply: [row: ChatRow]
@@ -24,34 +23,7 @@ const leads = computed(() => props.position === 'single' || props.position === '
 // New rows slide in; rows from a snapshot or history page, or drawn while the tab is hidden, don't.
 const entering = !props.room.isSettled(props.row.key) && !document.hidden && !reducedMotion.value
 
-// Streamed text is revealed a little every frame instead of in network-sized lumps. Each frame
-// drains a share of the backlog, so a big chunk catches up quickly and a trickle stays smooth.
-const shown = ref(props.row.draft && !reducedMotion.value ? 0 : props.row.body.length)
-let frame = 0
-function reveal() {
-  const body = props.row.body
-  const backlog = body.length - shown.value
-  if (backlog <= 0) {
-    frame = 0
-    return
-  }
-  let next = shown.value + Math.max(1, Math.ceil(backlog / 10))
-  // Never cut a surrogate pair in half.
-  if (next < body.length && /[\uD800-\uDBFF]/.test(body[next - 1]!)) next++
-  shown.value = next
-  frame = requestAnimationFrame(reveal)
-}
-watch([() => props.row.body, reducedMotion], ([body, reduced]) => {
-  if (shown.value > body.length) shown.value = body.length // replaced, not appended
-  if (reduced || document.hidden) {
-    cancelAnimationFrame(frame)
-    frame = 0
-    shown.value = body.length
-  } else if (!frame) frame = requestAnimationFrame(reveal)
-}, { immediate: true })
-const visibleBody = computed(() => shown.value >= props.row.body.length ? props.row.body : props.row.body.slice(0, shown.value))
-const revealing = computed(() => props.row.draft || shown.value < props.row.body.length)
-const html = computed(() => renderMarkdown(visibleBody.value, props.room.state.members, revealing.value))
+const html = computed(() => renderMarkdown(props.row.body, props.room.state.members))
 const quoted = computed(() => props.row.reply_to === null ? undefined : props.room.message(props.row.reply_to))
 const time = computed(() => new Date(props.row.created_at).toLocaleTimeString('zh-CN', {
   hour: '2-digit',
@@ -62,7 +34,7 @@ const fullTime = computed(() => new Date(props.row.created_at).toLocaleString('z
 const thought = computed(() => {
   const { run_id, thought_ms } = props.row.meta
   // One reply arrives as several bubbles; label only the bubble that closes the group.
-  if (author.value.kind !== 'agent' || props.row.draft || !['single', 'last'].includes(props.position)
+  if (author.value.kind !== 'agent' || !['single', 'last'].includes(props.position)
     || typeof run_id !== 'number' || !Number.isSafeInteger(run_id) || run_id < 1
     || typeof thought_ms !== 'number' || !Number.isSafeInteger(thought_ms) || thought_ms < 0) return
   return { runId: run_id, seconds: Number((thought_ms / 1000).toFixed(1)) }
@@ -139,7 +111,6 @@ function reply() {
 }
 
 onBeforeUnmount(() => {
-  cancelAnimationFrame(frame)
   clearTimeout(pressTimer)
   for (const timer of copyTimers.values()) clearTimeout(timer)
 })
@@ -151,17 +122,15 @@ onBeforeUnmount(() => {
     class="message-row"
     :class="[`pos-${position}`, {
       own,
-      draft: revealing,
       enter: entering && !own,
       'enter-own': entering && own,
       active,
       'show-actions': showActions || picking,
-      'can-animate': animate,
     }]"
     :style="{ '--member-color': memberColor(author) }"
     :data-message-key="row.key"
     tabindex="-1"
-    :aria-label="`${author.display_name}，${fullTime}${row.draft ? '，正在输入' : ''}`"
+    :aria-label="`${author.display_name}，${fullTime}`"
     @pointerdown="pressStart"
     @pointerup="pressEnd"
     @pointercancel="pressEnd"

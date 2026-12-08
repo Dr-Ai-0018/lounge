@@ -43,33 +43,6 @@ interface RenderEnv {
   members?: Member[]
 }
 
-/**
- * Trim the unfinished tail of a reply that is still streaming, so markup that will change
- * meaning once it is closed (a lone `**`, an open backtick, a list marker being typed) does
- * not flash as literal characters first.
- */
-export function tidyPartial(text: string): string {
-  let out = text.replace(/(^|\n)[ \t]*(?:[-*+]|\d+[.)])?[ \t]*$/, '$1')
-  const fence = /^```/gm
-  const fences = out.match(fence)?.length ?? 0
-  // Inside a code block everything is literal, except a closing fence still arriving.
-  if (fences % 2 === 1) return out.replace(/\n`{1,3}$/, '\n')
-  out = out.replace(/(?<!`)`{1,2}$/, '')
-  // Blank out code (fenced blocks, then inline spans) and escapes with same-length filler, so
-  // markers inside them are not counted and indices still line up with `out`.
-  const blank = (match: string) => ' '.repeat(match.length)
-  let masked = out.replace(/```[\s\S]*?```/g, blank).replace(/\\./g, blank)
-  const ticks = [...masked.matchAll(/`/g)]
-  if (ticks.length % 2 === 1) {
-    out = out.slice(0, ticks.at(-1)!.index)
-    masked = masked.slice(0, out.length)
-  }
-  masked = masked.replace(/`[^`\n]*`/g, blank)
-  const bold = [...masked.matchAll(/\*\*/g)]
-  if (bold.length % 2 === 1) out = out.slice(0, bold.at(-1)!.index)
-  return out.replace(/(?<![*\\])\*$/, '')
-}
-
-export function renderMarkdown(body: string, members: Member[], partial = false): string {
-  return md.render(partial ? tidyPartial(body) : body, { members } satisfies RenderEnv)
+export function renderMarkdown(body: string, members: Member[]): string {
+  return md.render(body, { members } satisfies RenderEnv)
 }
