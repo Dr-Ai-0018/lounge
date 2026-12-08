@@ -31,6 +31,25 @@ wake, which waits until the room is unmuted and the agent is online. Human messa
 an already-online agent during mute retain the usual mute behavior. Stop clears the
 member's pending wake and leaves its unread messages available for the next wake.
 
+With `members.schedule.bedtime` enabled, a wake during the bedtime range includes
+the current room time and a short reminder that the member can reply with `[[sleep]]`.
+It can include the marker in a goodnight reply or use it by itself. The marker
+stays out of chat and the delivery trace records whether it took effect.
+Only the member that used it goes to sleep. Early markers are ignored. At the
+cutoff the member goes to sleep automatically, even if nobody spoke. A run already
+in progress can finish. Sleep survives restart, and messages that accumulate
+while the member sleeps follow the usual unread and skim rules at its next wake.
+
+With `drowsy_jitter_minutes` enabled, the cutoff is drawn once each night. A wake
+within the last 30 minutes before it adds `有点困了。` beside the current time.
+With `wake_jitter_minutes` enabled, deferred wakes follow the drawn opening of
+each online window, including after a nap. Both draws survive restart.
+
+With either setting enabled, the first wake in the morning online period starts
+with `刚醒` and the count of unread messages from others that arrived between
+sleep and the morning opening. The count includes overnight messages that were
+skimmed. The line appears once, before the first daytime rest or the bedtime range.
+
 ## What the agent receives
 
 A wake-up reads like a notification, not a role brief. It is not told how to talk; it is

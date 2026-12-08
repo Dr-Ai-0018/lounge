@@ -88,6 +88,12 @@ def test_marker_filter_releases_ordinary_and_overlong_brackets():
     assert parse_reactions(overlong + "]]") == ("", [(None, "x" * 40)])
 
 
+def test_sleep_marker_is_silent_when_streamed_and_removed_from_reply():
+    filtered = MarkerFilter()
+    assert "".join(filtered.feed(char) for char in "[[sleep]]") == ""
+    assert parse_reply("晚安 [[sleep]]") == ("晚安", False)
+
+
 def test_marker_filter_hides_complete_marker_at_buffer_limit():
     longest = "[[react:" + "x" * 30 + "]]"
     assert len(longest) == 40

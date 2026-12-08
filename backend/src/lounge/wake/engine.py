@@ -36,6 +36,7 @@ from .bubbles import split_bubbles
 from .memory import MemoryError_
 from .prompt import (
     SEND_MARKER,
+    SLEEP_MARKER,
     MarkerFilter,
     build_look_prompt,
     build_prompt,
@@ -46,6 +47,7 @@ from .prompt import (
 )
 from .rhythm import MemorySnapshot, SessionMemory, read_persona
 from .schedule import DailySchedule
+from .schedule_jitter import JitteredSchedule, Morning
 from .trace import RunTrace, TraceStep
 
 log = logging.getLogger(__name__)
@@ -78,6 +80,8 @@ class _PendingWake:
 @dataclass
 class _ActiveRun:
     quiet: bool
+    woke_at: datetime
+    morning_day: date | None = None
     trace: RunTrace = field(default_factory=RunTrace)
     sending: bool = False
     interruption: str | None = None
@@ -136,18 +140,39 @@ class WakeEngine:
         self._closing = False
         self._quiet = False
         self._tz = ZoneInfo(config.limits.timezone)
-        self._schedules = {
-            agent.id: DailySchedule(agent.schedule.online)
-            for agent in config.agents
-            if agent.schedule.online is not None
-        }
+        self._schedules: dict[str, DailySchedule] = {}
+        self._jittered: dict[str, JitteredSchedule] = {}
+        for agent in config.agents:
+            schedule = agent.schedule
+            if schedule.online is None:
+                continue
+            if schedule.drowsy_jitter_minutes or schedule.wake_jitter_minutes:
+                jittered = JitteredSchedule(
+                    schedule.online,
+                    schedule.bedtime,
+                    schedule.drowsy_jitter_minutes,
+                    schedule.wake_jitter_minutes,
+                    self._tz,
+                )
+                self._jittered[agent.id] = jittered
+                self._schedules[agent.id] = jittered
+            else:
+                self._schedules[agent.id] = DailySchedule(schedule.online, schedule.bedtime)
+        self._chosen_bedtimes: dict[str, datetime] = {}
+        self._published_schedule: dict[str, dict[str, bool | str | None]] | None = None
         self._schedule_task: asyncio.Task[None] | None = None
 
     # -- public ---------------------------------------------------------------
 
     async def load_room_state(self) -> None:
         self._quiet = await self.store.get_state(QUIET_KEY, "0") == "1"
+        for agent_id, schedule in self._schedules.items():
+            if schedule.bedtime and (stamp := await self.store.get_state(f"asleep:{agent_id}")):
+                self._chosen_bedtimes[agent_id] = datetime.fromisoformat(stamp)
         if self._schedules:
+            now = self._now()
+            await self._prepare_schedules(now)
+            self._published_schedule = self.schedule_view(now)
             self._schedule_task = asyncio.create_task(self._watch_schedules(), name="schedules")
 
     def room_view(self) -> dict[str, Any]:
@@ -172,16 +197,23 @@ class WakeEngine:
 
     async def stats_snapshot(self) -> dict[str, Any]:
         day = self._today()
+        limits = await self._limits_view(day)
+        agents = {a.id: await self.store.agent_stats(a.id, day) for a in self.config.agents}
+        async with self._schedule_lock:
+            now = self._now()
+            await self._prepare_schedules(now)
+            schedule = self.schedule_view(now)
         return {
-            "limits": await self._limits_view(day),
-            "agents": {a.id: await self.store.agent_stats(a.id, day) for a in self.config.agents},
-            "schedule": self.schedule_view(self._now()),
+            "limits": limits,
+            "agents": agents,
+            "schedule": schedule,
         }
 
     async def wake(self, agent_id: str, *, new_session: bool = False) -> None:
         if new_session and not isinstance(self.adapters.get(agent_id), SessionAdapter):
             raise AdapterError("this adapter does not support sessions")
         async with self._schedule_lock:
+            await self._prepare_schedules(self._now())
             if not self._online(agent_id, self._now()):
                 raise AdapterError("this member is resting")
             await self.store.set_state(ROUND_KEY, "1")
@@ -202,6 +234,7 @@ class WakeEngine:
         async with self._schedule_lock:
             if self._closing:
                 return
+            await self._prepare_schedules(self._now())
             if author.kind == HUMAN:
                 if not self._quiet:
                     await self.store.set_state(ROUND_KEY, "1")
@@ -281,21 +314,38 @@ class WakeEngine:
     def _now(self) -> datetime:
         return datetime.now(self._tz)
 
+    async def _prepare_schedules(self, now: datetime) -> None:
+        for agent_id, schedule in self._jittered.items():
+            await schedule.prepare(self.store, agent_id, now.date())
+
     def _online(self, agent_id: str, now: datetime) -> bool:
         schedule = self._schedules.get(agent_id)
-        return schedule is None or schedule.online(now)
+        return schedule is None or schedule.online(now, self._chosen_bedtimes.get(agent_id))
+
+    def _asleep_at(self, agent_id: str, now: datetime) -> datetime | None:
+        schedule = self._schedules.get(agent_id)
+        return schedule.asleep_at(now, self._chosen_bedtimes.get(agent_id)) if schedule else None
 
     def schedule_view(self, now: datetime) -> dict[str, dict[str, bool | str | None]]:
         result = {}
         for member in self.config.members:
-            online = self._online(member.id, now)
-            result[member.id] = {
-                "online": online,
-                "next_online_at": (
-                    None if online else self._schedules[member.id].next_online(now).isoformat()
-                ),
-            }
+            agent_id = member.id
+            schedule = self._schedules.get(agent_id)
+            chosen_at = self._chosen_bedtimes.get(agent_id)
+            entry: dict[str, bool | str | None] = {"online": True, "next_online_at": None}
+            if schedule and not schedule.online(now, chosen_at):
+                entry["online"] = False
+                entry["next_online_at"] = schedule.next_online(now, chosen_at).isoformat()
+                if (asleep_at := schedule.asleep_at(now, chosen_at)) is not None:
+                    entry["asleep_at"] = asleep_at.isoformat()
+            result[agent_id] = entry
         return result
+
+    def _publish_schedule(self, now: datetime) -> None:
+        current = self.schedule_view(now)
+        if current != self._published_schedule:
+            self._published_schedule = current
+            self.hub.broadcast({"type": "schedule.updated", "schedule": current})
 
     async def _offer(self, agent_id: str, trigger: str) -> None:
         if not self._online(agent_id, self._now()):
@@ -311,6 +361,7 @@ class WakeEngine:
     async def _release_deferred(self, now: datetime) -> None:
         if self._quiet or self._closing:
             return
+        await self._prepare_schedules(now)
         for agent_id in self._schedules:
             if not self._online(agent_id, now):
                 continue
@@ -323,17 +374,12 @@ class WakeEngine:
                     self._schedule(agent_id, AGENT)
 
     async def _watch_schedules(self) -> None:
-        previous = None
         while not self._closing:
-            now = self._now()
-            online = tuple(self._online(agent_id, now) for agent_id in self._schedules)
-            if previous is not None and online != previous:
-                self.hub.broadcast(
-                    {"type": "schedule.updated", "schedule": self.schedule_view(now)}
-                )
-            previous = online
             async with self._schedule_lock:
                 try:
+                    now = self._now()
+                    await self._prepare_schedules(now)
+                    self._publish_schedule(now)
                     await self._release_deferred(now)
                 except Exception:  # noqa: BLE001 - try again on the next clock tick
                     log.exception("could not check scheduled wake-ups")
@@ -393,21 +439,29 @@ class WakeEngine:
         }
 
     async def _unread(
-        self, agent_id: str, after_id: int | None, *, first_page: int | None = None
+        self,
+        agent_id: str,
+        after_id: int | None,
+        *,
+        first_page: int | None = None,
+        morning: Morning | None = None,
     ) -> UnreadBatch:
         return await self.store.unread_batch(
             agent_id,
             after_id,
             limit=self.config.limits.unread_message_limit,
             first_page=first_page or self.config.limits.history_page_size,
+            overnight=(morning.slept_at, morning.woke_at) if morning else None,
         )
 
-    async def _batch(self, agent: MemberConfig, manual: bool) -> UnreadBatch:
+    async def _batch(
+        self, agent: MemberConfig, manual: bool, morning: Morning | None
+    ) -> UnreadBatch:
         cursor = await self.store.get_cursor(agent.id)
         page = self.config.limits.history_page_size
         if agent.rhythm.session == "idle":
             page = max(page, SKIM_RECENT_MESSAGES)
-        batch = await self._unread(agent.id, cursor, first_page=page)
+        batch = await self._unread(agent.id, cursor, first_page=page, morning=morning)
         if manual and not batch.messages and cursor is not None:
             # Only revisit already-seen history; messages arriving now belong to the next batch.
             recent = await self.store.messages_before(cursor + 1, page)
@@ -434,6 +488,7 @@ class WakeEngine:
             if pending.delay is not None and not pending.delay.cancelled():
                 pending.delay.result()
             queued = pending.trigger
+            await self._prepare_schedules(self._now())
             if not self._online(agent.id, self._now()):
                 if queued != MANUAL:
                     await self._defer(agent.id, queued)
@@ -443,7 +498,8 @@ class WakeEngine:
             if queued == AGENT and deferred == HUMAN:
                 queued = HUMAN
             revisit = queued == MANUAL and agent.rhythm.session != "daily"
-            batch = await self._batch(agent, manual=revisit)
+            morning = await self._first_morning(agent.id, self._now())
+            batch = await self._batch(agent, manual=revisit, morning=morning)
             if not batch.messages and queued != MANUAL:
                 if deferred and deferred_key:
                     await self.store.set_state(deferred_key, "")
@@ -461,14 +517,30 @@ class WakeEngine:
                 turns_left = cap - used - 1
             elif deferred == HUMAN:
                 await self.store.set_state(ROUND_KEY, "1")
+            woke_at = self._now()
+            if agent.id in self._jittered and not self._online(agent.id, woke_at):
+                if queued != MANUAL:
+                    await self._defer(agent.id, queued)
+                return
             run_id = await self.store.start_run(agent.id, trigger, day)
             if deferred and deferred_key:
                 await self.store.set_state(deferred_key, "")
             self._active[agent.id] = _ActiveRun(
-                quiet=self._quiet, new_session=pending.new_session, day=day
+                quiet=self._quiet,
+                woke_at=woke_at,
+                morning_day=morning.day if morning else None,
+                new_session=pending.new_session,
+                day=day,
             )
 
         await self._run(agent, run_id, trigger, batch, turns_left)
+
+    async def _first_morning(self, agent_id: str, now: datetime) -> Morning | None:
+        if schedule := self._jittered.get(agent_id):
+            morning = schedule.morning(now, self._chosen_bedtimes.get(agent_id))
+            if morning and await self.store.get_state(f"morning:{agent_id}") != str(morning.day):
+                return morning
+        return None
 
     async def _run(
         self,
@@ -488,6 +560,7 @@ class WakeEngine:
         messages = batch.messages
         timeout = agent.adapter.timeout_seconds if agent.adapter else 300
         try:
+            woke_at = run.woke_at
             deadline = asyncio.get_running_loop().time() + timeout
             previous = await self._load_session(agent, run)
             initial_notice = self._record_skim(run, "generate", batch)
@@ -500,6 +573,20 @@ class WakeEngine:
                 prompt = await self._wake_prompt(
                     agent, run, messages, turns_left, skim_notice=initial_notice
                 )
+            schedule = self._schedules.get(agent.id)
+            jittered = self._jittered.get(agent.id)
+            can_sleep = schedule is not None and schedule.can_sleep(woke_at)
+            drowsy = jittered is not None and jittered.drowsy(woke_at)
+            if can_sleep or drowsy:
+                clock = f"现在 {woke_at:%H:%M}"
+                clock += f"，想睡了可以带 {SLEEP_MARKER}。" if can_sleep else "。"
+                if drowsy:
+                    clock += "有点困了。"
+                prompt = f"{clock}\n\n{prompt}"
+            if run.morning_day is not None:
+                prompt = f"刚醒，夜里攒了 {batch.overnight_count} 条消息。\n\n{prompt}"
+                run.check_interruption()
+                await self.store.set_state(f"morning:{agent.id}", str(run.morning_day))
             final = await self._generate(
                 agent,
                 run_id,
@@ -512,9 +599,9 @@ class WakeEngine:
             final = await self._commit_session(agent, run, final, previous, batch.through, memory)
             seen = batch.through
             draft = await self._resolve_look(agent, run_id, final.text, prompt, seen, deadline)
-            incoming = await self._unread(agent.id, batch.through or 0)
             text = draft
-            if incoming.messages:
+            incoming = await self._unread(agent.id, batch.through or 0)
+            if incoming.messages and self._asleep_at(agent.id, self._now()) is None:
                 run.check_interruption()
                 notice = self._record_skim(run, "recheck", incoming)
                 prompt = build_recheck_prompt(
@@ -705,9 +792,25 @@ class WakeEngine:
                 continue  # Invalid emoji and missing targets are quiet no-ops for agents.
             step.event({"type": "reaction", "message_id": target, "emoji": emoji})
         run.check_interruption()
+        if SLEEP_MARKER in text:
+            await self._choose_bedtime(agent.id, run, step)
         if bubbles:
             await self._post_bubbles(agent.id, run_id, run, bubbles, ended, step)
         return bool(bubbles) or not reactions
+
+    async def _choose_bedtime(self, agent_id: str, run: _ActiveRun, step: TraceStep) -> None:
+        async with self._schedule_lock:
+            run.check_interruption()
+            now = self._now()
+            schedule = self._schedules.get(agent_id)
+            if schedule and schedule.can_sleep(now) and self._asleep_at(agent_id, now) is None:
+                stamp = now.isoformat()
+                await self.store.set_state(f"asleep:{agent_id}", stamp)
+                self._chosen_bedtimes[agent_id] = now
+                step.event({"type": "sleep", "asleep_at": stamp})
+                self._publish_schedule(self._now())
+            else:
+                step.event({"type": "sleep", "asleep_at": None})
 
     async def _post_bubbles(
         self,

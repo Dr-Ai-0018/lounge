@@ -17,6 +17,7 @@ from .memory import EDITABLE, SECTION_BUDGETS
 PASS_MARKER = "[[pass]]"
 SEND_MARKER = "[[send]]"
 END_MARKER = "[[end]]"
+SLEEP_MARKER = "[[sleep]]"
 REACT_PREFIX = "[[react:"
 LOOK_PREFIX = "[[look:"
 MAX_MARKER_CHARS = 40
@@ -217,7 +218,7 @@ def parse_reply(text: str) -> tuple[str, bool]:
     """Return (message body, ended). An empty body means the agent stayed silent."""
     text, _ = parse_reactions(text)
     ended = END_MARKER in text
-    body = text.replace(END_MARKER, "").replace(PASS_MARKER, "").strip()
+    body = text.replace(END_MARKER, "").replace(PASS_MARKER, "").replace(SLEEP_MARKER, "").strip()
     return body, ended
 
 
@@ -247,7 +248,7 @@ class MarkerFilter:
     does not switch the agent's activity to typing.
     """
 
-    MARKERS = (PASS_MARKER, SEND_MARKER, END_MARKER)
+    MARKERS = (PASS_MARKER, SEND_MARKER, END_MARKER, SLEEP_MARKER)
 
     def __init__(self) -> None:
         self._held = ""

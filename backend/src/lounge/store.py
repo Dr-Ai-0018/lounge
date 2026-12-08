@@ -160,6 +160,7 @@ class UnreadBatch:
     messages: list[Message]
     through: int | None
     skipped: SkippedMessages | None = None
+    overnight_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -471,9 +472,20 @@ class Store:
         return await self._run(op)
 
     async def unread_batch(
-        self, agent_id: str, after_id: int | None, *, limit: int, first_page: int
+        self,
+        agent_id: str,
+        after_id: int | None,
+        *,
+        limit: int,
+        first_page: int,
+        overnight: tuple[datetime, datetime] | None = None,
     ) -> UnreadBatch:
         """Fetch a wake snapshot, retaining direct messages and the latest 30 on overflow."""
+
+        def count_overnight(messages: list[Message]) -> int:
+            assert overnight is not None
+            start, end = overnight
+            return sum(start <= datetime.fromisoformat(msg.created_at) < end for msg in messages)
 
         def op(db: sqlite3.Connection) -> UnreadBatch:
             db.execute("BEGIN")
@@ -481,9 +493,13 @@ class Store:
                 "SELECT MAX(id) FROM messages WHERE id > ?", (after_id or 0,)
             ).fetchone()[0]
             if through is None:
-                return UnreadBatch([], after_id)
+                return UnreadBatch([], after_id, overnight_count=0 if overnight else None)
             lower = after_id or 0
             bounds = (lower, through, agent_id)
+            night_filter = (
+                "julianday(m.created_at) >= julianday(?) AND julianday(m.created_at) < julianday(?)"
+            )
+            night_bounds = tuple(stamp.isoformat() for stamp in overnight) if overnight else ()
             overflow = db.execute(
                 "SELECT 1 FROM messages WHERE id > ? AND id <= ? AND author != ?"
                 " ORDER BY id DESC LIMIT 1 OFFSET ?",
@@ -502,7 +518,18 @@ class Store:
                         " ORDER BY id",
                         bounds,
                     )
-                return UnreadBatch([_row_to_message(row, {}) for row in rows], through)
+                messages = [_row_to_message(row, {}) for row in rows]
+                night_count = None
+                if overnight is not None:
+                    if after_id is None:
+                        night_count = db.execute(
+                            "SELECT COUNT(*) FROM messages AS m"
+                            f" WHERE id > ? AND id <= ? AND author != ? AND {night_filter}",
+                            (*bounds, *night_bounds),
+                        ).fetchone()[0]
+                    else:
+                        night_count = count_overnight(messages)
+                return UnreadBatch(messages, through, overnight_count=night_count)
 
             recent_start = db.execute(
                 "SELECT id FROM messages WHERE id > ? AND id <= ? AND author != ?"
@@ -521,8 +548,11 @@ class Store:
                 ))
             """
             params = (lower, recent_start, agent_id, agent_id, agent_id)
-            count, first, last = db.execute(
-                f"SELECT COUNT(*), MIN(m.id), MAX(m.id) {older} AND NOT {direct}", params
+            # Reuse the skim scan to count overnight messages among the skipped rows.
+            night_column = f", COUNT(*) FILTER (WHERE {night_filter})" if overnight else ", NULL"
+            count, first, last, skipped_overnight = db.execute(
+                f"SELECT COUNT(*), MIN(m.id), MAX(m.id){night_column} {older} AND NOT {direct}",
+                (*night_bounds, *params),
             ).fetchone()
             rows = db.execute(
                 f"SELECT m.* {older} AND {direct}"
@@ -530,8 +560,12 @@ class Store:
                 " ORDER BY id",
                 (*params, recent_start, through, agent_id),
             )
+            messages = [_row_to_message(row, {}) for row in rows]
             skipped = SkippedMessages(count, first, last) if count else None
-            return UnreadBatch([_row_to_message(row, {}) for row in rows], through, skipped)
+            night_count = (
+                None if skipped_overnight is None else skipped_overnight + count_overnight(messages)
+            )
+            return UnreadBatch(messages, through, skipped, night_count)
 
         return await self._run(op)
 
@@ -844,6 +878,18 @@ class Store:
 
     async def set_state(self, key: str, value: str) -> None:
         await self._run(lambda db: _set_state(db, key, value))
+
+    async def get_or_create_state(self, key: str, create: Callable[[], str]) -> str:
+        def op(db: sqlite3.Connection) -> str:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT value FROM room_state WHERE key = ?", (key,)).fetchone()
+            if row is not None:
+                return row[0]
+            value = create()
+            _set_state(db, key, value)
+            return value
+
+        return await self._run(op)
 
 
 def _set_state(db: sqlite3.Connection, key: str, value: str) -> None:

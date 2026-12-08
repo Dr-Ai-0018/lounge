@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import re
 import tomllib
+from datetime import time
 from pathlib import Path
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -23,6 +24,8 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+
+from .wake.schedule import Bedtime
 
 MEMBER_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,31}$"
 CONFIG_ENV = "LOUNGE_CONFIG"
@@ -161,6 +164,9 @@ class RhythmConfig(_Strict):
 
 class ScheduleConfig(_Strict):
     online: list[str] | None = Field(None, min_length=1)
+    bedtime: tuple[str, str] | None = None
+    drowsy_jitter_minutes: int = Field(0, ge=0, strict=True)
+    wake_jitter_minutes: int = Field(0, ge=0, strict=True)
 
     @field_validator("online")
     @classmethod
@@ -173,6 +179,21 @@ class ScheduleConfig(_Strict):
             if window[:5] == window[6:]:
                 raise ValueError("online windows need different start and end times")
         return windows
+
+    @model_validator(mode="after")
+    def _valid_bedtime(self) -> ScheduleConfig:
+        if self.drowsy_jitter_minutes and self.bedtime is None:
+            raise ValueError("drowsy_jitter_minutes needs bedtime")
+        if self.wake_jitter_minutes and not self.online:
+            raise ValueError("wake_jitter_minutes needs online windows")
+        if self.bedtime is not None:
+            if not self.online:
+                raise ValueError("bedtime needs online windows")
+            if any(not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", t) for t in self.bedtime):
+                raise ValueError("bedtime times must use HH:MM")
+            starts = [time.fromisoformat(window[:5]) for window in self.online]
+            Bedtime.from_times(starts, self.bedtime)
+        return self
 
 
 class MemberConfig(_Strict):

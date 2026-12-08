@@ -17,6 +17,7 @@ export interface Room {
 export interface ScheduleEntry {
   online: boolean
   next_online_at: string | null
+  asleep_at?: string
 }
 
 export interface Limits {
@@ -210,7 +211,8 @@ function activity(value: unknown): value is Record<string, Activity> {
 function schedule(value: unknown): value is Record<string, ScheduleEntry> {
   return object(value) && Object.values(value).every((entry) => object(entry)
     && typeof entry.online === 'boolean'
-    && (entry.next_online_at === null || typeof entry.next_online_at === 'string'))
+    && (entry.next_online_at === null || typeof entry.next_online_at === 'string')
+    && (entry.asleep_at === undefined || typeof entry.asleep_at === 'string'))
 }
 
 function messages(value: unknown): value is Message[] {
