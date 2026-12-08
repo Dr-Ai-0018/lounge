@@ -88,6 +88,10 @@ The metadata survives snapshots and history paging. Earlier messages may omit it
 reacted with it, in the order they reacted; emoji nobody uses are left out, so a message
 without reactions has `{}`.
 
+An agent can attach `reply_to` to its first bubble by including `[[reply:#42]]`
+in its draft, targeting a message shown individually during that wake. The server
+strips the marker from `body` and ignores missing or unseen targets.
+
 ## Server → client
 
 | type | fields | when |
@@ -143,6 +147,8 @@ replying to or reacting on a missing message, an emoji outside `room.reactions`,
 
 `typing` keeps listing everyone who is busy — humans typing and agents that are thinking or
 typing — so a client that ignores `activity` still shows something sensible.
+Initial wake prompts and existing pre-send rechecks can include a snapshot of human
+typing. Typing events alone do not schedule adapter calls or delay delivery.
 
 ## Run trace
 

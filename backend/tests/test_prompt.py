@@ -2,7 +2,13 @@ import pytest
 
 from lounge.config import LoungeConfig
 from lounge.store import Message
-from lounge.wake.prompt import MarkerFilter, build_prompt, parse_reactions, parse_reply
+from lounge.wake.prompt import (
+    MarkerFilter,
+    build_prompt,
+    parse_reactions,
+    parse_reply,
+    parse_reply_target,
+)
 
 
 def test_prompt_reads_like_a_notification_not_a_role_brief():
@@ -39,6 +45,7 @@ def test_prompt_reads_like_a_notification_not_a_role_brief():
     assert "Here with you: Alex (Al), Rowan." in prompt
     assert "You're Willow. Just be yourself." in prompt
     assert "each line you write goes out as its own message" in prompt
+    assert prompt.count("[[reply:#42]]") == 1
     assert "@Rowan wakes only Rowan." in prompt
     assert "@alex" not in prompt and "@willow" not in prompt
     assert prompt.endswith("[#7 2026-12-07 22:46 Alex]\nhi\n")
@@ -105,3 +112,12 @@ def test_marker_filter_hides_complete_marker_at_buffer_limit():
 
 def test_oversized_message_id_is_stripped_and_treated_as_missing():
     assert parse_reactions("[[react:#" + "9" * 5000 + " 😂]]") == ("", [(0, "😂")])
+
+
+def test_reply_marker_is_silent_when_streamed_and_rejects_out_of_range_ids():
+    marker = "[[reply:#42]]"
+    for split in range(len(marker) + 1):
+        filtered = MarkerFilter()
+        assert filtered.feed(marker[:split]) + filtered.feed(marker[split:]) == ""
+    assert parse_reply_target(f"{marker} quoted [[reply:#43]]") == ("quoted", 42)
+    assert parse_reply_target(f"[[reply:#{2**63}]] unquoted") == ("unquoted", None)

@@ -385,7 +385,8 @@ async def test_initial_and_recheck_skim_keep_direct_messages_and_report_gaps(tmp
         assert f"中间还有 2 条没细看（#{first}–#{last}）" in prompt
         kept = ("tagged", "reply", "latest 0", "latest 29")
         assert all(f"{prefix} {part}" in prompt for part in kept)
-        assert f"{prefix} older" not in prompt and "my earlier bubble" not in prompt
+        assert f"{prefix} older" not in prompt
+        assert f'(replying to #{parent.id} "my earlier bubble")' in prompt
     assert await store.get_cursor("willow") == end[-1]
     (run,) = await store.recent_runs("willow", 10)
     trace = await store.run_trace(run["id"])
@@ -394,6 +395,76 @@ async def test_initial_and_recheck_skim_keep_direct_messages_and_report_gaps(tmp
         "recheck": {"count": 2, "first_id": end[0], "last_id": end[1]},
     }
     assert trace["look"] is None
+    store.close()
+
+
+@pytest.mark.parametrize("choice", ["keep", "initial", "incoming", "hidden", "missing"])
+async def test_reply_marker_uses_visible_messages_and_only_the_first_bubble(
+    tmp_path, wake_sleeps, choice
+):
+    def reply(prompt, number):
+        if number == 1:
+            return f"[[reply:#{initial.id}]] first\nsecond"
+        if choice == "keep":
+            return "[[send]]"
+        target = {"initial": initial.id, "incoming": incoming.id, "hidden": parent.id}
+        return f"[[reply:#{target.get(choice, 999)}]] first\nsecond"
+
+    willow = Scripted(reply, gate=asyncio.Event())
+    _, store, _, engine, rec = make(tmp_path, {"willow": willow})
+    preview = "第一行\n" + "春" * 76
+    parent = await store.add_message("willow", preview + "超出的内容")
+    await store.set_cursor("willow", parent.id)
+    initial = await store.add_message("alex", "initial", reply_to=parent.id)
+    engine.hub.set_typing("alex", True)
+    engine.hub.set_typing("rowan", True)
+    await engine.wake("willow")
+    await asyncio.wait_for(willow.started.wait(), 1)
+    engine.hub.set_typing("alex", False)
+    incoming = await store.add_message("alex", "incoming", reply_to=initial.id)
+    willow.gate.set()
+    _, release = await asyncio.wait_for(wake_sleeps.get(), 1)
+    release.set()
+    await engine.idle()
+
+    generate, recheck = willow.prompts
+    escaped = preview.replace("\n", "\\n")
+    assert f'(replying to #{parent.id} "{escaped}…")' in generate
+    assert "超出的内容" not in generate
+    assert f'(replying to #{initial.id} "initial")' in recheck
+    assert "Alex正在输入" in generate and "Alex正在输入" not in recheck
+    for prompt in willow.prompts:
+        assert "Willow正在输入" not in prompt and "Rowan正在输入" not in prompt
+    expected = {"keep": initial.id, "initial": initial.id, "incoming": incoming.id}
+    posted = await store.messages_after(incoming.id)
+    assert [(m.body, m.reply_to) for m in posted] == [
+        ("first", expected.get(choice)),
+        ("second", None),
+    ]
+    assert [e["message"]["reply_to"] for e in rec.of("message.created")] == [
+        expected.get(choice),
+        None,
+    ]
+    store.close()
+
+
+@pytest.mark.parametrize("incoming", [False, True])
+async def test_typing_is_a_snapshot_and_does_not_trigger_a_recheck(tmp_path, incoming):
+    willow = Scripted(always("hello"), gate=asyncio.Event())
+    _, store, chat, engine, _ = make(tmp_path, {"willow": willow})
+    await chat.post("alex", "hi @willow")
+    await asyncio.wait_for(willow.started.wait(), 1)
+    if incoming:
+        await store.add_message("alex", "one more thing")
+    engine.hub.set_typing("alex", True)
+    willow.gate.set()
+    await asyncio.wait_for(engine.idle(), 1)
+
+    assert len(willow.prompts) == (2 if incoming else 1)
+    assert "Alex正在输入" not in willow.prompts[0]
+    if incoming:
+        assert "Alex正在输入" in willow.prompts[1]
+    assert (await store.messages_before(None, 1))[0].body == "hello"
     store.close()
 
 
@@ -413,7 +484,7 @@ async def test_look_is_single_private_followup_with_historical_neighbours(tmp_pa
             else:
                 if at_recheck:
                     await store.add_message("alex", "arrived during look")
-                yield Final("found it [[look:#1]]")
+                yield Final(f"found it [[look:#1]][[reply:#{wanted.id}]]")
 
     prompts = []
     config, store, _, engine, _ = make(tmp_path, {"willow": Looking()})
@@ -441,6 +512,7 @@ async def test_look_is_single_private_followup_with_historical_neighbours(tmp_pa
     names += ["look", "deliver"]
     assert [step["name"] for step in trace["steps"]] == names
     message = await store.get_message(run["message_id"])
+    assert message.reply_to == wanted.id
     assert message.meta["run_id"] == run["id"]
     assert message.meta["thought_ms"] == sum(
         step["duration_ms"] for step in trace["steps"] if step["name"] != "deliver"

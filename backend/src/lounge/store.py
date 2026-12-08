@@ -13,7 +13,7 @@ import sqlite3
 import threading
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
@@ -132,6 +132,7 @@ class Message:
     created_at: str
     meta: dict[str, Any] = field(default_factory=dict)
     reactions: dict[str, list[str]] = field(default_factory=dict)
+    reply_preview: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -566,6 +567,32 @@ class Store:
                 None if skipped_overnight is None else skipped_overnight + count_overnight(messages)
             )
             return UnreadBatch(messages, through, skipped, night_count)
+
+        return await self._run(op)
+
+    async def with_reply_previews(self, messages: list[Message]) -> list[Message]:
+        """Attach up to 80 characters of the quoted message for private prompts."""
+        targets = sorted({m.reply_to for m in messages if m.reply_to is not None})
+        if not targets:
+            return messages
+
+        def op(db: sqlite3.Connection) -> list[Message]:
+            previews: dict[int, str] = {}
+            for offset in range(0, len(targets), 500):
+                batch = targets[offset : offset + 500]
+                placeholders = ",".join("?" for _ in batch)
+                rows = db.execute(
+                    f"SELECT id, substr(body, 1, 81) FROM messages WHERE id IN ({placeholders})",
+                    batch,
+                )
+                previews.update(
+                    (message_id, body[:80] + ("…" if len(body) > 80 else ""))
+                    for message_id, body in rows
+                )
+            return [
+                replace(m, reply_preview=previews[m.reply_to]) if m.reply_to in previews else m
+                for m in messages
+            ]
 
         return await self._run(op)
 

@@ -72,6 +72,7 @@ class SessionMemory:
         yesterday = await self.store.messages_in_day(
             self._midnight(today - timedelta(days=1)), self._midnight(today), 20
         )
+        yesterday = await self.store.with_reply_previews(yesterday)
         snapshot = await self._memory_snapshot(agent)
         return build_day_context(self.config, snapshot.packet(), yesterday), yesterday
 
@@ -179,7 +180,7 @@ class SessionMemory:
         batch: UnreadBatch,
         turns_left: int | None,
         skim_notice: str | None,
-    ) -> tuple[str, MemorySnapshot | None]:
+    ) -> tuple[str, MemorySnapshot | None, set[int]]:
         assert agent.memory
         snapshot = await self._memory_snapshot(agent)
         through = batch.through or 0
@@ -196,26 +197,31 @@ class SessionMemory:
             and message.id not in old_ids
             and (message.id <= cursor or message.author == agent.id)
         ]
+        old = [message for message in old if message.id not in shown]
+        recent = await self.store.with_reply_previews(recent)
+        messages = await self.store.with_reply_previews(batch.messages)
         first = build_idle_context(self.config, snapshot.packet(), recent, idle_minutes)
         prompt = build_prompt(
             self.config,
             agent,
-            batch.messages,
+            messages,
             None,
             turns_left,
             skim_notice=skim_notice,
             first_context=first,
         )
         if own:
+            old = await self.store.with_reply_previews(old)
             prompt += (
                 "\n"
                 + build_idle_consolidation(
                     self.config,
-                    [message for message in old if message.id not in shown],
+                    old,
                     own,
                     agent.memory.budget_tokens,
                     with_reply=True,
                 )
                 + "\n"
             )
-        return prompt, snapshot if own else None
+        shown.update(message.id for message in recent + old)
+        return prompt, snapshot if own else None, shown
