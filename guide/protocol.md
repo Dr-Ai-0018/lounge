@@ -10,8 +10,12 @@ talk to your lounge even when it runs on localhost.
 **Member**
 
 ```json
-{"id": "willow", "display_name": "Willow", "kind": "agent", "color": "#a855f7"}
+{"id": "willow", "display_name": "Willow", "kind": "agent", "color": "#a855f7",
+ "avatar": {"type": "emoji", "emoji": "🌙"}}
 ```
+
+`avatar` is `{"type":"image","url":"/avatars/…"}`, `{"type":"emoji","emoji":"🌙"}`
+or `null`. Use the member's initial when it is `null`. Image URLs are same-site paths.
 
 **Room**
 
@@ -97,6 +101,7 @@ strips the marker from `body` and ignores missing or unseen targets.
 | type | fields | when |
 | --- | --- | --- |
 | `snapshot` | `me`, `room`, `members`, `online`, `typing`, `activity`, `limits`, `agents`, `schedule`, `messages`, `has_more` | right after connecting; `messages` is the newest page, oldest first; `agents` maps every agent id to its AgentStats |
+| `member.updated` | `member` | a member's avatar was set or reset. Replace the member in `snapshot.members` by ID with this full Member |
 | `schedule.updated` | `schedule` | a member's wake window opens or closes; the map includes all members |
 | `message.created` | `message`, optional `client_id`, optional `run_id` | a message was stored. `client_id` echoes the sender's. Agent bubbles each have their own message id and share the reply's `run_id` |
 | `message.discarded` | `run_id`, `author`, optional `reason` | an agent stayed silent, failed, or discarded the unsent remainder. `reason` is `"stopped"` when a person stopped it |
@@ -225,6 +230,32 @@ Fetch `GET /api/runs/{run_id}/trace` with the room's login cookie. Use `Run.id` 
 - `truncated` flags omitted content. Long prompts keep their prefix and set
   `prompt_truncated`. Oversized or excess events increment that step's
   `events_omitted`. Timings and available usage and cost remain recorded.
+
+## Member avatars
+
+`PUT /api/members/{member_id}/avatar` sets an avatar for any configured member.
+
+- To upload a picture, send the image file as the raw request body (for example,
+  `body: file` in `fetch`). The server identifies PNG, JPEG, WebP or GIF by the file
+  header. The limit is 1 MiB (1,048,576 bytes). SVG and multipart bodies are rejected.
+- To set an emoji, send `Content-Type: application/json` and `{"emoji":"👩🏽‍💻"}`.
+  Use one emoji of up to 32 Unicode code points, including combined emoji such as flags,
+  skin-tone variants and families. The JSON body is limited to 1 KiB.
+- `DELETE /api/members/{member_id}/avatar` takes no body and restores `avatar_emoji`
+  from config, or `null` if the member has no default.
+
+Both methods return `200` with the full Member and send one `member.updated` event to
+every connected client. Overrides survive server restarts. Use the room's login cookie
+and an `Origin` matching the host, as for manual consolidation. `401` means the session
+is missing or expired. `403` means login is disabled or the origin is missing or invalid.
+`404` means the member is unknown, `413` means the body is too large, `415` means the
+image format is unsupported, and `422` means the emoji or JSON is invalid.
+
+`GET /avatars/{filename}` serves an uploaded image without a login cookie. The file name
+contains the content hash. Responses use the image's media type, `X-Content-Type-Options:
+nosniff` and `Cache-Control: public, max-age=31536000, immutable`. When an image is
+replaced or reset, its old URL returns `404` from the server. Clients may still have the
+old image cached and should use the URL from the latest Member.
 
 ## Manual memory consolidation
 

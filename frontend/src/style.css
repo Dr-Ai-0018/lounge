@@ -197,3 +197,22 @@ a {
     scroll-behavior: auto !important;
   }
 }
+
+/* A chosen picture fills the circle; an emoji sits on a soft wash of the member's colour. */
+.avatar-image {
+  overflow: hidden;
+  background: var(--bubble);
+}
+
+.avatar-image img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.avatar-emoji {
+  background: color-mix(in srgb, var(--member-color) 22%, var(--surface));
+  font-family: var(--sans);
+  font-size: 1.25em;
+  font-weight: 400;
+}

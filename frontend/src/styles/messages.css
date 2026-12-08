@@ -491,3 +491,61 @@
   padding: 2px 0;
   font-size: inherit;
 }
+
+/* Empty and connecting rooms: a lamp in the middle of the floor, unlit while the door opens. */
+.room-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 100%;
+  padding: 48px 24px;
+  text-align: center;
+}
+
+.room-placeholder p {
+  margin: 14px 0 0;
+  font-family: var(--serif);
+  font-size: 17px;
+  color: var(--text);
+}
+
+.room-placeholder small {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.placeholder-lamp {
+  position: relative;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, var(--muted) 70%, transparent);
+  animation: lamp-wait 1.6s var(--ease) infinite;
+}
+
+.placeholder-lamp.lit {
+  border-color: transparent;
+  background: var(--accent-strong);
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent-strong) 14%, transparent),
+    0 0 32px 10px color-mix(in srgb, var(--accent-strong) 22%, transparent);
+  animation: none;
+}
+
+@keyframes lamp-wait {
+  50% { opacity: 0.35; }
+}
+
+.history-status {
+  display: flex;
+  justify-content: center;
+  padding: 12px 0 4px;
+  color: var(--muted);
+  font-family: var(--serif);
+  font-size: 12.5px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .placeholder-lamp { animation: none; }
+}

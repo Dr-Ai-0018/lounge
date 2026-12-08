@@ -53,6 +53,14 @@ def test_run_trace_is_unavailable_without_login_enabled(client):
     assert client.get("/api/runs/1/trace").status_code == 403
 
 
+def test_avatar_mutations_are_unavailable_without_login_enabled(client):
+    for method in ("PUT", "DELETE"):
+        response = client.request(
+            method, "/api/members/alex/avatar", headers={"origin": "http://testserver"}
+        )
+        assert response.status_code == 403
+
+
 def test_snapshot_and_message_fanout(client):
     with client.websocket_connect("/ws") as a, client.websocket_connect("/ws") as b:
         snap = recv_until(a, "snapshot")

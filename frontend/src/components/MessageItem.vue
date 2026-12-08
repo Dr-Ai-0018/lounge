@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import MemberAvatar from './MemberAvatar.vue'
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { initials, memberColor, summary } from '../lib/presentation'
+import { memberColor, summary } from '../lib/presentation'
 import { renderMarkdown } from '../lib/markdown'
 import type { GroupPosition } from '../lib/timeline'
 import { reducedMotion } from '../lib/motion'
@@ -141,7 +142,7 @@ onBeforeUnmount(() => {
     @mouseleave="picking = false"
   >
     <div v-if="!own" class="avatar-slot">
-      <span v-if="leads" class="avatar" aria-hidden="true">{{ initials(author.display_name) }}</span>
+      <MemberAvatar v-if="leads" :member="author" />
     </div>
     <div class="message-content">
       <div v-if="leads && !own" class="author-name">{{ author.display_name }}</div>

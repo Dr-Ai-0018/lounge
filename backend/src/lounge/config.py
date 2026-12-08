@@ -25,6 +25,7 @@ from pydantic import (
     model_validator,
 )
 
+from .avatars import validate_avatar_emoji
 from .wake.schedule import Bedtime
 
 MEMBER_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,31}$"
@@ -201,6 +202,7 @@ class MemberConfig(_Strict):
     display_name: str = Field(min_length=1, max_length=64)
     kind: Literal["human", "agent"]
     color: str | None = Field(None, pattern=r"^#[0-9a-fA-F]{6}$")
+    avatar_emoji: str | None = None
     # What others in the room usually call this member, shown to agents when they wake.
     nicknames: list[Annotated[str, Field(min_length=1, max_length=32)]] = Field(
         default_factory=list, max_length=12
@@ -210,6 +212,11 @@ class MemberConfig(_Strict):
     memory: MemoryConfig | None = None
     rhythm: RhythmConfig = Field(default_factory=RhythmConfig)
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
+
+    @field_validator("avatar_emoji")
+    @classmethod
+    def _avatar_emoji(cls, value: str | None) -> str | None:
+        return validate_avatar_emoji(value) if value is not None else None
 
     @model_validator(mode="after")
     def _adapter_matches_kind(self) -> MemberConfig:

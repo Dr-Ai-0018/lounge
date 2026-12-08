@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import MemberAvatar from './MemberAvatar.vue'
 import { computed } from 'vue'
 import type { RoomStore } from '../stores/room'
-import { initials, joinNames, memberColor } from '../lib/presentation'
+import { joinNames, memberColor } from '../lib/presentation'
 
 const props = defineProps<{ room: RoomStore }>()
 const MAX_AVATARS = 3
@@ -31,12 +32,13 @@ const onlyThinking = computed(() => busy.value.every((item) => item.thinking))
     <div v-if="busy.length" class="typing-bar" :class="{ thinking: onlyThinking }" aria-live="polite">
       <span class="typing-faces" aria-hidden="true">
         <TransitionGroup name="face">
-          <span
+          <MemberAvatar
             v-for="{ member } in busy.slice(0, MAX_AVATARS)"
             :key="member.id"
-            class="avatar typing-face"
+            class="typing-face"
             :style="{ '--member-color': memberColor(member) }"
-          >{{ initials(member.display_name) }}</span>
+            :member="member"
+          />
         </TransitionGroup>
         <span v-if="busy.length > MAX_AVATARS" class="avatar typing-face more">+{{ busy.length - MAX_AVATARS }}</span>
       </span>

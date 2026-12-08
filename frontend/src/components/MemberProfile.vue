@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import MemberAvatar from './MemberAvatar.vue'
 import { computed, ref, watch } from 'vue'
 import type { RoomStore } from '../stores/room'
 import TraceView from './TraceView.vue'
-import { RUN_STATUS, ago, duration, initials, memberColor, money, presence } from '../lib/presentation'
+import AvatarEditor from './AvatarEditor.vue'
+import { RUN_STATUS, ago, duration, memberColor, money, presence } from '../lib/presentation'
 
 const props = defineProps<{ room: RoomStore, id: string }>()
 const member = computed(() => props.room.member(props.id))
@@ -24,12 +26,13 @@ watch(() => [isAgent.value, props.room.state.loaded, stats.value] as const, ([ag
 <template>
   <div class="profile" :style="{ '--member-color': memberColor(member) }">
     <div class="profile-card">
-      <span class="avatar avatar-lg" aria-hidden="true">{{ initials(member.display_name) }}</span>
+      <MemberAvatar class="avatar-lg" :member="member" />
       <div>
         <h3>{{ member.display_name }}<small v-if="isMe">（你）</small></h3>
         <p class="profile-id">@{{ member.id }}</p>
       </div>
     </div>
+    <AvatarEditor v-if="room.state.authEnabled" :member="member" />
     <dl class="profile-facts">
       <div>
         <dt>身份</dt>
