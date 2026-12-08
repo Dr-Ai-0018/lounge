@@ -1,8 +1,7 @@
 """Wake a Codex session with `codex exec resume`.
 
 The final reply is read from the `-o/--output-last-message` file, which does not depend on
-the JSON event schema. `--json` events are scanned only for an early copy of the reply
-(shown as one delta) and for error messages.
+the JSON event schema. `--json` events supply the trace, usage, early text and errors.
 """
 
 from __future__ import annotations
@@ -14,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import CodexCliAdapter as CodexCliConfig
-from .base import AdapterError, AdapterEvent, Delta, Final
+from .base import AdapterError, AdapterEvent, CliEvent, Delta, Final, token_usage
 from .subprocess_util import Process
 
 
@@ -70,12 +69,22 @@ class CodexCliAdapter:
                             continue
                         if not isinstance(event, dict):
                             continue
+                        usage = None
+                        if event.get("type") == "turn.completed":
+                            usage = token_usage(
+                                event.get("usage"),
+                                input_tokens="input_tokens",
+                                output_tokens="output_tokens",
+                                cache_read_input_tokens="cached_input_tokens",
+                            )
+                        yield CliEvent(event, usage=usage)
                         text, error = _event_text(event)
                         if text:
                             yield Delta(text)
                         if error:
                             errors.append(error)
                     code, err = await proc.finish()
+                    yield CliEvent({"type": "process.exit", "returncode": code, "stderr": err})
             except OSError as exc:
                 raise AdapterError(f"could not start {self.config.executable!r}: {exc}") from exc
             reply = out.read_text(encoding="utf-8") if out.exists() else ""

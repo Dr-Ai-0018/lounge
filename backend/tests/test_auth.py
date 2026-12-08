@@ -2,6 +2,7 @@ import asyncio
 import base64
 import hashlib
 import sqlite3
+import sys
 from contextlib import closing
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ from lounge import auth, auth_http
 from lounge.api import create_app
 from lounge.auth import COOKIE_NAME, hash_password, matching_counter, totp_code, verify_password
 from lounge.cli import main
-from lounge.config import ConfigError, LoungeConfig, load_config
+from lounge.config import ConfigError, LoungeConfig, MemberConfig, load_config
 from lounge.store import Store
 
 KEY = b"12345678901234567890"
@@ -139,6 +140,56 @@ def test_login_cookie_session_and_api_guard(client, config, clock):
         "me": "alex",
         "expires_at": datetime.fromtimestamp(clock.epoch + 172800, UTC).isoformat(),
     }
+
+
+def test_run_trace_requires_login_and_uses_run_id(config, clock):
+    agent = MemberConfig.model_validate(
+        {
+            "id": "willow",
+            "display_name": "Willow",
+            "kind": "agent",
+            "adapter": {
+                "type": "command",
+                "argv": [sys.executable, "-I", "-c", "input(); print('hello')"],
+            },
+        }
+    )
+    config = config.model_copy(update={"members": [*config.members, agent]})
+    with closing(Store(config.server.data_dir)) as store:
+        legacy_id = asyncio.run(store.start_run("willow", "human", "2026-12-08"))
+        asyncio.run(store.finish_run(legacy_id, "pass"))
+
+    with TestClient(create_app(config), base_url=HOST, client=("127.0.0.1", 3456)) as client:
+        assert client.get(f"/api/runs/{legacy_id}/trace").status_code == 401
+        assert login(client, clock).status_code == 204
+        with client.websocket_connect(SOCKET) as ws:
+            assert ws.receive_json()["type"] == "snapshot"
+            ws.send_json({"type": "agent.wake", "member_id": "willow"})
+            while ws.receive_json()["type"] != "agent.stats":
+                pass
+            ws.send_json({"type": "runs.list", "member_id": "willow"})
+            runs = ws.receive_json()
+            assert runs["type"] == "runs"
+            run_id = runs["runs"][0]["id"]
+
+        url = f"/api/runs/{run_id}/trace"
+        response = client.get(url)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        trace = response.json()
+        assert trace["run"] == {**runs["runs"][0], "agent_id": "willow"}
+        generate, deliver = trace["steps"]
+        assert "Willow" in generate["prompt"]
+        assert generate["events"][0]["data"] == {"type": "stdout", "text": "hello\n"}
+        assert deliver["events"][0]["data"] == {
+            "type": "message",
+            "message_id": trace["run"]["message_id"],
+        }
+        assert client.get(f"/api/runs/{legacy_id}/trace").status_code == 404
+        assert client.get(f"/api/runs/{run_id + 1}/trace").status_code == 404
+        assert client.get("/api/runs/0/trace").status_code == 422
+        assert client.post("/api/logout", headers=ORIGIN).status_code == 204
+        assert client.get(url).status_code == 401
 
 
 def test_public_static_and_insecure_local_cookie(config, clock, tmp_path):

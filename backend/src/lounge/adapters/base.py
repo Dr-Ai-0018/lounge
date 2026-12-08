@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Protocol
+from math import isfinite
+from typing import Any, Protocol
 
 
 @dataclass(frozen=True)
@@ -25,7 +26,34 @@ class Final:
     cost_is_cumulative: bool = False
 
 
-AdapterEvent = Delta | Final
+@dataclass(frozen=True)
+class CliEvent:
+    """An event for the run log, with optional accounting from the CLI."""
+
+    data: dict[str, Any]
+    usage: dict[str, int] | None = None
+    cumulative_cost_usd: float | None = None
+    session_id: str | None = None
+
+
+def token_usage(data: object, **fields: str) -> dict[str, int] | None:
+    if not isinstance(data, dict):
+        return None
+    usage = {
+        name: value
+        for name, key in fields.items()
+        if type(value := data.get(key)) is int and 0 <= value < 2**63
+    }
+    return usage or None
+
+
+def dollar_amount(value: object) -> float | None:
+    if type(value) in (int, float) and 0 <= value < 1e100 and isfinite(value):
+        return float(value)
+    return None
+
+
+AdapterEvent = Delta | Final | CliEvent
 
 
 class AdapterError(Exception):
@@ -34,7 +62,7 @@ class AdapterError(Exception):
 
 class Adapter(Protocol):
     def run(self, prompt: str) -> AsyncIterator[AdapterEvent]:
-        """Yield zero or more Delta events, then one Final. Raise AdapterError on failure.
+        """Yield Delta and CliEvent as available, then one Final. Raise AdapterError on failure.
 
         The caller enforces the timeout by cancelling the iteration; implementations must
         clean up (kill subprocesses) when cancelled.

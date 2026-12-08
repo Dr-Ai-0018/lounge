@@ -46,6 +46,10 @@ def test_health(client):
     assert client.get("/api/health").json() == {"ok": True}
 
 
+def test_run_trace_is_unavailable_without_login_enabled(client):
+    assert client.get("/api/runs/1/trace").status_code == 403
+
+
 def test_snapshot_and_message_fanout(client):
     with client.websocket_connect("/ws") as a, client.websocket_connect("/ws") as b:
         snap = recv_until(a, "snapshot")

@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from ..config import ClaudeCliAdapter as ClaudeCliConfig
-from .base import AdapterError, AdapterEvent, Delta, Final
+from .base import AdapterError, AdapterEvent, CliEvent, Delta, Final, dollar_amount, token_usage
 from .subprocess_util import Process
 
 
@@ -63,18 +63,33 @@ class ClaudeCliAdapter:
                         continue
                     if not isinstance(event, dict):
                         continue
+                    if event.get("type") == "result":
+                        result = event
+                        session_id = event.get("session_id")
+                        yield CliEvent(
+                            event,
+                            usage=token_usage(
+                                event.get("usage"),
+                                input_tokens="input_tokens",
+                                output_tokens="output_tokens",
+                                cache_read_input_tokens="cache_read_input_tokens",
+                                cache_write_input_tokens="cache_creation_input_tokens",
+                            ),
+                            cumulative_cost_usd=dollar_amount(event.get("total_cost_usd")),
+                            session_id=session_id if isinstance(session_id, str) else None,
+                        )
+                    else:
+                        yield CliEvent(event)
                     if (text := text_delta(event)) is not None:
                         yield Delta(text)
-                    elif event.get("type") == "result":
-                        result = event
                 code, err = await proc.finish()
+                yield CliEvent({"type": "process.exit", "returncode": code, "stderr": err})
         except OSError as exc:
             raise AdapterError(f"could not start {self.config.executable!r}: {exc}") from exc
 
         if result is None:
             raise AdapterError(f"claude exited with {code} without a result: {err.strip()}")
-        cost = result.get("total_cost_usd")
-        cost = float(cost) if isinstance(cost, int | float) else None
+        cost = dollar_amount(result.get("total_cost_usd"))
         if result.get("is_error") or result.get("subtype") != "success":
             detail = result.get("result") or result.get("errors") or err.strip()
             raise AdapterError(f"claude run failed ({result.get('subtype')}): {detail}")

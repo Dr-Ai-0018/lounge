@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from lounge.adapters import AdapterError, Delta, Final
+from lounge.adapters import AdapterError, CliEvent, Delta, Final
 from lounge.chat import ChatService
 from lounge.config import LoungeConfig
 from lounge.hub import Hub
@@ -272,6 +272,12 @@ async def test_recheck_uses_new_messages_and_draft_in_one_run(tmp_path, decision
     assert await store.get_cursor("willow") == last.id
     (run,) = await store.recent_runs("willow", 10)
     assert run["cost_usd"] == pytest.approx(0.02)
+    trace = await store.run_trace(run["id"])
+    generate, review, deliver = trace["steps"]
+    assert [step["name"] for step in trace["steps"]] == ["generate", "recheck", "deliver"]
+    assert [generate["prompt"], review["prompt"]] == [initial, recheck]
+    assert [generate["cost_usd"], review["cost_usd"]] == [0.01, 0.01]
+    assert 0 <= deliver["duration_ms"] <= trace["duration_ms"]
     posted = await store.messages_after(last.id)
     assert [m.body for m in posted] == ([] if expected is None else [expected])
 
@@ -338,6 +344,10 @@ async def test_failed_or_stopped_recheck_keeps_reviewed_messages_read(tmp_path, 
     assert await store.messages_after(reviewed.id) == []
     (run,) = await store.recent_runs("willow", 10)
     assert run["status"] == ("stopped" if stop else "error")
+    trace = await store.run_trace(run["id"])
+    assert [step["name"] for step in trace["steps"]] == ["generate", "recheck"]
+    assert trace["steps"][1]["status"] == ("interrupted" if stop else "error")
+    assert trace["steps"][1]["error"] == (None if stop else "recheck failed")
     store.close()
 
 
@@ -524,28 +534,37 @@ async def test_concurrent_agents_cannot_overshoot_the_cap(tmp_path):
     store.close()
 
 
-class CumulativeCost(Scripted):
-    def __init__(self, totals):
-        super().__init__(always("hi"))
-        self.totals = iter(totals)
-
-    async def run(self, prompt):
-        self.prompts.append(prompt)
-        yield Final("hi", cost_usd=next(self.totals), cost_is_cumulative=True)
-
-
 async def test_cumulative_cost_becomes_per_run_delta(tmp_path):
-    willow = CumulativeCost([20.0, 20.4, 20.45])
-    config, store, chat, engine, rec = make(tmp_path, {"willow": willow})
-    for i in range(3):
+    results = iter([("a", 20.0), ("b", 21.0), ("a", 20.4), ("a", 20.45)])
+
+    class CumulativeCost:
+        async def run(self, prompt):
+            session, total = next(results)
+            yield CliEvent(
+                {"type": "result"},
+                usage={"input_tokens": 9},
+                session_id=session,
+                cumulative_cost_usd=total,
+            )
+            if total == 20.4:
+                raise AdapterError("budget exhausted")
+            yield Final("hi", cost_usd=total, cost_is_cumulative=True)
+
+    _, store, chat, engine, _ = make(tmp_path, {"willow": CumulativeCost()})
+    for i in range(4):
         await chat.post("alex", f"q{i} @willow")
         await engine.idle()
 
     def costs(db):
         return [r[0] for r in db.execute("SELECT cost_usd FROM wake_runs ORDER BY id")]
 
-    assert await store._run(costs) == [None, pytest.approx(0.4), pytest.approx(0.05)]
-    assert [e["members"] for e in rec.of("activity")] == [{"willow": "thinking"}, {}] * 3
+    assert await store._run(costs) == [None, None, pytest.approx(0.4), pytest.approx(0.05)]
+    failure = await store.run_trace(3)
+    assert failure["run"]["error"] == "budget exhausted"
+    (step,) = failure["steps"]
+    assert step["reported_total_cost_usd"] == 20.4
+    assert step["usage"] == {"input_tokens": 9}
+    assert step["events"][0]["data"] == {"type": "result"}
     store.close()
 
 
