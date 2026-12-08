@@ -289,8 +289,25 @@ defineExpose({ goBottom })
   line-height: 1.5;
 }
 
+.time-marker {
+  align-items: center;
+  gap: 14px;
+  margin: 22px 0 6px;
+}
+
+.time-marker::before,
+.time-marker::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+
 .time-marker span {
   color: var(--muted);
+  font-family: var(--serif);
+  font-size: 12.5px;
+  letter-spacing: 0.04em;
 }
 
 .system-line span {
@@ -383,18 +400,17 @@ defineExpose({ goBottom })
 .unread-divider {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   margin: 18px 0 4px;
   color: var(--accent);
   font-size: 12px;
 }
 
-.unread-divider::before,
 .unread-divider::after {
   content: "";
   flex: 1;
   height: 1px;
-  background: color-mix(in srgb, var(--accent-strong) 35%, transparent);
+  background: color-mix(in srgb, var(--accent-strong) 45%, transparent);
 }
 
 /* Nothing breathes or bounces while the tab is in the background. */

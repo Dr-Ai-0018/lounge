@@ -74,7 +74,7 @@ onBeforeUnmount(room.stop)
       <div class="composer-dock">
         <TypingBar :room="room" />
         <div v-if="room.state.room?.quiet" class="quiet-strip">
-          <span>🌙 客厅静音中：消息照常保存，但不会叫醒 AI</span>
+          <span>客厅静音中：消息照常保存，但不会叫醒 AI</span>
           <button class="text-button" @click="room.setQuiet(false)">解除</button>
         </div>
         <Composer :room="room" @sent="onSent" />

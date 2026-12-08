@@ -114,9 +114,9 @@ onBeforeUnmount(() => clearInterval(clock))
   align-items: stretch;
   width: min(380px, 100%);
   padding: 36px 30px 30px;
-  border-radius: 24px;
-  background: var(--bubble);
-  box-shadow: var(--shadow-float);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line), var(--shadow-float);
 }
 
 .login-lamp {
@@ -128,8 +128,10 @@ onBeforeUnmount(() => clearInterval(clock))
 
 h1 {
   margin: 0;
-  font-size: 22px;
-  font-weight: 650;
+  font-family: var(--serif);
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
   text-align: center;
 }
 
@@ -153,7 +155,7 @@ h1 {
   height: 44px;
   padding: 0 14px;
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: var(--radius-sm);
   background: var(--chat);
   color: var(--text);
   font: inherit;
@@ -181,7 +183,7 @@ h1 {
 .login-submit {
   height: 46px;
   margin-top: 6px;
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   background: var(--accent-strong);
   color: var(--on-accent);
   font-size: 15px;

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { RoomStore } from '../stores/room'
+import TraceView from './TraceView.vue'
 import { RUN_STATUS, ago, duration, initials, memberColor, money, presence } from '../lib/presentation'
 
 const props = defineProps<{ room: RoomStore, id: string }>()
@@ -11,6 +12,8 @@ const isAgent = computed(() => member.value.kind === 'agent')
 const stats = computed(() => props.room.state.agents[props.id])
 const runs = computed(() => props.room.state.runs[props.id])
 const running = computed(() => Boolean(props.room.state.activity[props.id]))
+const opened = ref<number | null>(null)
+watch(() => props.id, () => { opened.value = null })
 
 // Fetch the run list when the panel opens and again whenever this agent finishes a run.
 watch(() => [isAgent.value, props.room.state.loaded, stats.value] as const, ([agent, loaded]) => {
@@ -64,11 +67,14 @@ watch(() => [isAgent.value, props.room.state.loaded, stats.value] as const, ([ag
       <p v-else-if="!runs.length" class="muted-note">还没有被叫醒过</p>
       <ol v-else>
         <li v-for="run in runs" :key="run.id" :class="`run-${run.status}`">
-          <span class="run-status">{{ RUN_STATUS[run.status] ?? run.status }}</span>
-          <span class="run-meta">
-            {{ ago(run.started_at) }} · {{ run.trigger === 'human' ? '有人叫' : 'AI 叫' }}<template v-if="duration(run.started_at, run.finished_at)"> · {{ duration(run.started_at, run.finished_at) }}</template><template v-if="run.cost_usd"> · {{ money(run.cost_usd) }}</template>
-          </span>
-          <span v-if="run.error" class="run-reason" :title="run.error">{{ run.error }}</span>
+          <button class="run-toggle" :aria-expanded="opened === run.id" @click="opened = opened === run.id ? null : run.id">
+            <span class="run-status">{{ RUN_STATUS[run.status] ?? run.status }}</span>
+            <span class="run-meta">
+              {{ ago(run.started_at) }} · {{ run.trigger === 'human' ? '有人叫' : 'AI 叫' }}<template v-if="duration(run.started_at, run.finished_at)"> · {{ duration(run.started_at, run.finished_at) }}</template><template v-if="run.cost_usd"> · {{ money(run.cost_usd) }}</template>
+            </span>
+            <span v-if="run.error" class="run-reason" :title="run.error">{{ run.error }}</span>
+          </button>
+          <TraceView v-if="opened === run.id" :run-id="run.id" />
         </li>
       </ol>
     </section>

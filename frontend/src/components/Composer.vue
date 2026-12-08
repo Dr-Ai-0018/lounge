@@ -98,6 +98,22 @@ function onCompositionEnd() {
   onInput()
 }
 
+async function startMention() {
+  const element = input.value
+  if (!element) return
+  const at = element.selectionStart ?? text.value.length
+  const end = element.selectionEnd ?? at
+  const before = text.value.slice(0, at)
+  const inserted = before && !/[\s(（]$/u.test(before) ? ' @' : '@'
+  text.value = before + inserted + text.value.slice(end)
+  dismissed.value = false
+  await nextTick()
+  element.focus()
+  element.setSelectionRange(at + inserted.length, at + inserted.length)
+  caret.value = at + inserted.length
+  resize()
+}
+
 async function choose(member: Member) {
   if (!mention.value) return
   const inserted = `@${member.display_name} `
@@ -178,7 +194,7 @@ onBeforeUnmount(stopTyping)
         ref="input"
         v-model="text"
         rows="1"
-        placeholder="说点什么吧…"
+        placeholder="在客厅里说点什么…"
         :disabled="!room.state.loaded"
         :aria-expanded="pickerOpen"
         :aria-controls="pickerOpen ? 'mention-list' : undefined"
@@ -195,12 +211,17 @@ onBeforeUnmount(stopTyping)
         @compositionupdate="updateTyping"
         @compositionend="onCompositionEnd"
       />
-      <button class="send-button" :disabled="!room.state.loaded || !text.trim() || composing" aria-label="发送消息" title="发送消息" @click="send">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 19V5m0 0-6 6m6-6 6 6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" /></svg>
-      </button>
-    </div>
-    <div id="composer-hint" class="composer-hint">
-      {{ room.state.connection === 'connected' ? 'Enter 发送 · Shift + Enter 换行 · 支持 Markdown' : '连上之后，排队的消息会自动送出' }}
+      <div class="composer-tools">
+        <button class="tool-button" type="button" :disabled="!room.state.loaded" aria-label="提到某人" title="提到某人（@）" @mousedown.prevent @click="startMention">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="3.6" stroke="currentColor" stroke-width="1.7" /><path d="M15.6 8.4v4.8a2.6 2.6 0 0 0 5.2 0V12a8.8 8.8 0 1 0-3.4 6.9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" /></svg>
+        </button>
+        <span id="composer-hint" class="composer-hint">
+          {{ room.state.connection === 'connected' ? 'Enter 发送 · Shift + Enter 换行 · 支持 Markdown' : '连上之后，排队的消息会自动送出' }}
+        </span>
+        <button class="send-button" :disabled="!room.state.loaded || !text.trim() || composing" aria-label="发送消息" title="发送消息" @click="send">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 19V5m0 0-6 6m6-6 6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+        </button>
+      </div>
     </div>
   </footer>
 </template>

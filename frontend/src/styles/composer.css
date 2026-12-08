@@ -1,10 +1,11 @@
 .composer {
-  z-index: 1;
+  position: relative;
+  z-index: 4;
   flex: none;
   width: 100%;
   max-width: 920px;
   margin: 0 auto;
-  padding: 4px var(--space-5) max(10px, env(safe-area-inset-bottom));
+  padding: 4px var(--space-5) max(16px, env(safe-area-inset-bottom));
   background: var(--chat);
 }
 
@@ -15,9 +16,9 @@
   gap: var(--space-3);
   margin: 0 6px 8px;
   padding: 6px 6px 6px 12px;
-  border-left: 3px solid var(--accent-strong);
-  border-radius: 6px 12px 12px 6px;
-  background: var(--accent-soft);
+  border-left: 2px solid var(--accent-strong);
+  border-radius: 2px;
+  background: transparent;
   font-size: 13px;
   line-height: 1.45;
 }
@@ -56,17 +57,39 @@
 .input-wrap {
   position: relative;
   display: flex;
-  align-items: flex-end;
-  gap: var(--space-2);
-  padding: 5px 5px 5px 18px;
-  border-radius: 24px;
+  flex-direction: column;
+  padding: 12px 10px 8px 16px;
+  border-radius: 14px;
   background: var(--bubble);
-  box-shadow: var(--shadow), 0 0 0 1px var(--line);
-  transition: box-shadow 0.2s ease;
+  box-shadow: 0 0 0 1px var(--line);
+  transition: box-shadow 0.15s var(--ease);
 }
 
 .input-wrap:focus-within {
-  box-shadow: var(--shadow), 0 0 0 1.5px color-mix(in srgb, var(--accent-strong) 60%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-strong) 55%, transparent);
+}
+
+.composer-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 6px 0 0 -8px;
+}
+
+.tool-button {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+}
+
+.tool-button:hover:not(:disabled) {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
 }
 
 textarea {
@@ -76,7 +99,7 @@ textarea {
   min-width: 0;
   min-height: 24px;
   max-height: 144px;
-  margin: 8px 0;
+  margin: 0 6px 0 0;
   padding: 0;
   overflow-y: hidden;
   resize: none;
@@ -103,10 +126,11 @@ textarea:disabled {
 .send-button {
   display: grid;
   place-items: center;
-  width: 40px;
-  height: 40px;
+  width: 32px;
+  height: 32px;
   flex: none;
-  border-radius: 50%;
+  margin-left: auto;
+  border-radius: var(--radius-sm);
   color: var(--on-accent);
   background: var(--accent-strong);
   transition: background-color 0.15s ease, opacity 0.15s ease, transform 0.15s ease;
@@ -125,11 +149,13 @@ textarea:disabled {
 }
 
 .composer-hint {
-  min-height: 22px;
-  padding: 4px 18px 0;
-  color: var(--muted);
-  font-size: 11.5px;
+  overflow: hidden;
+  padding-left: 4px;
+  color: var(--faint);
+  font-size: 12px;
   line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 @media (max-width: 600px) {

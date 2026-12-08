@@ -37,10 +37,10 @@
 
 .author-name {
   max-width: 100%;
-  padding: 0 0 3px 6px;
-  color: color-mix(in srgb, var(--member-color) 75%, var(--text));
-  font-size: 13px;
-  font-weight: 600;
+  padding: 0 0 3px 4px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
@@ -228,10 +228,10 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 26px;
-  padding: 0 9px 0 7px;
+  height: 24px;
+  padding: 0 8px 0 6px;
   border-radius: 999px;
-  background: var(--bubble);
+  background: transparent;
   box-shadow: 0 0 0 1px var(--line);
   color: var(--muted);
   font-size: 12.5px;
@@ -244,9 +244,9 @@
 
 .chip.mine {
   background: var(--accent-soft);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-strong) 55%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-strong) 45%, transparent);
   color: var(--accent);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .chip:hover:not(:disabled) {
@@ -254,7 +254,7 @@
 }
 
 .chip-emoji {
-  font-size: 15px;
+  font-size: 14px;
 }
 
 .chip-enter-active {
@@ -308,22 +308,23 @@
   min-width: 0;
   margin: 2px 0 6px;
   padding: 4px 10px;
-  border-left: 3px solid color-mix(in srgb, var(--quote-color, var(--accent)) 70%, transparent);
-  border-radius: 4px 10px 10px 4px;
-  background: color-mix(in srgb, var(--quote-color, var(--accent)) 10%, transparent);
+  border-left: 2px solid color-mix(in srgb, currentColor 30%, transparent);
+  border-radius: 2px;
+  background: transparent;
   text-align: left;
   line-height: 1.45;
 }
 
 .quote:hover {
-  background: color-mix(in srgb, var(--quote-color, var(--accent)) 16%, transparent);
+  background: color-mix(in srgb, currentColor 6%, transparent);
 }
 
 .quote-author {
   max-width: 100%;
-  color: color-mix(in srgb, var(--quote-color, var(--accent)) 75%, var(--text));
+  color: inherit;
+  opacity: 0.85;
   font-size: 12.5px;
-  font-weight: 600;
+  font-weight: 500;
   overflow-wrap: anywhere;
 }
 
@@ -332,7 +333,8 @@
   width: 100%;
   max-width: 420px;
   overflow: hidden;
-  color: var(--muted);
+  color: inherit;
+  opacity: 0.7;
   font-size: 12.5px;
   text-overflow: ellipsis;
   white-space: nowrap;

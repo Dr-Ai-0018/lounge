@@ -65,7 +65,7 @@ watch(() => props.room.roomName.value, (name) => { document.title = name }, { im
   flex: none;
   gap: var(--space-3);
   box-sizing: border-box;
-  height: 60px;
+  height: 56px;
   padding: 8px var(--space-5);
   background: color-mix(in srgb, var(--chat) 90%, transparent);
   border-bottom: 1px solid var(--line);
@@ -78,20 +78,36 @@ watch(() => props.room.roomName.value, (name) => { document.title = name }, { im
 }
 
 .room-text {
+  display: flex;
   flex: 1;
+  align-items: baseline;
+  gap: 12px;
   min-width: 0;
 }
 
+/* On wide screens the sidebar already names the room; the bar only says who is home. */
 h1 {
-  font-size: 16px;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  font-family: var(--serif);
+  font-size: 18px;
   font-weight: 600;
-  line-height: 1.35;
+  line-height: 1.3;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.room-text > div {
+  min-width: 0;
 }
 
 .room-text p {
   overflow: hidden;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 13.5px;
   line-height: 1.4;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -149,6 +165,14 @@ h1 {
 
   .room-header .lamp {
     display: block;
+  }
+
+  h1 {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip-path: none;
   }
 }
 </style>

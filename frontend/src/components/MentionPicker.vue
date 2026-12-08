@@ -48,9 +48,9 @@ watch(() => props.selected, () => {
   left: 0;
   width: min(360px, 100%);
   overflow: hidden;
-  background: var(--bubble);
-  border-radius: 14px;
-  box-shadow: var(--shadow-float);
+  background: var(--surface);
+  border-radius: var(--radius-card);
+  box-shadow: 0 0 0 1px var(--line), var(--shadow-float);
 }
 
 .mention-heading {
