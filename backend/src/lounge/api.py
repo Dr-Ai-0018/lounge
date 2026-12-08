@@ -28,7 +28,9 @@ from fastapi.staticfiles import StaticFiles
 
 from .adapters import AdapterError
 from .auth import COOKIE_NAME, SESSION_CLOSE_CODE, Auth, require_credentials, session_digest
-from .auth_http import mount_auth, origin_allowed
+from .auth_http import mount_auth, origin_allowed, require_room_origin
+from .avatar_http import mount_avatars
+from .avatars import Avatars
 from .chat import ChatError, ChatService
 from .config import LoungeConfig
 from .hub import HUMAN_TYPING_TTL, Client, Hub
@@ -49,13 +51,6 @@ def token_ok(expected: str | None, given: str | None) -> bool:
     return given is not None and hmac.compare_digest(expected.encode(), given.encode())
 
 
-def member_view(config: LoungeConfig) -> list[dict[str, Any]]:
-    return [
-        {"id": m.id, "display_name": m.display_name, "kind": m.kind, "color": m.color}
-        for m in config.members
-    ]
-
-
 def create_app(config: LoungeConfig) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -70,8 +65,11 @@ def create_app(config: LoungeConfig) -> FastAPI:
                     "marked %d wake runs left over from a previous crash as interrupted", stale
                 )
             hub = Hub()
+            avatars = Avatars(config.server.data_dir, store, hub)
+            await avatars.load(config.members)
             app.state.store = store
             app.state.hub = hub
+            app.state.avatars = avatars
             chat = ChatService(config, store, hub)
             engine = WakeEngine(config, store, hub, chat)
             try:
@@ -87,6 +85,7 @@ def create_app(config: LoungeConfig) -> FastAPI:
     app = FastAPI(title="Lounge", lifespan=lifespan, docs_url=None, redoc_url=None)
     if config.auth.enabled:
         mount_auth(app, config)
+    mount_avatars(app, config)
 
     @app.get("/api/health")
     async def health() -> dict[str, bool]:
@@ -109,13 +108,7 @@ def create_app(config: LoungeConfig) -> FastAPI:
 
     @app.post("/api/members/{member_id}/consolidate")
     async def consolidate(member_id: str, day: date, request: Request) -> dict[str, str]:
-        origin = request.headers.get("origin")
-        if (
-            not config.auth.enabled
-            or not origin
-            or not origin_allowed(origin, request.headers.get("host"))
-        ):
-            raise HTTPException(403, "room login and a same-origin request are required")
+        require_room_origin(request, config)
         agent = config.member(member_id)
         if agent is None or not agent.rhythm.consolidate:
             raise HTTPException(404, "consolidation is disabled for this member")
@@ -163,6 +156,9 @@ def create_app(config: LoungeConfig) -> FastAPI:
         # Register first so nothing that happens from here on is missed; the client's queue
         # holds those events until the snapshot below has been sent.
         client = hub.join(ws, me)
+        avatars: Avatars = app.state.avatars
+        # Capture members before yielding so queued updates follow this view in order.
+        members = [avatars.member_view(member) for member in config.members]
         writer: asyncio.Task[None] | None = None
         try:
             recent = await store.messages_before(None, page + 1)
@@ -172,7 +168,7 @@ def create_app(config: LoungeConfig) -> FastAPI:
                 "type": "snapshot",
                 "me": me,
                 "room": engine.room_view(),
-                "members": member_view(config),
+                "members": members,
                 "online": hub.online(),
                 "typing": hub.typing(),
                 "activity": hub.activity(),

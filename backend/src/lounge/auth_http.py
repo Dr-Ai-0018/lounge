@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from ipaddress import IPv4Address, IPv6Address, ip_address
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from starlette._utils import get_route_path
 from starlette.requests import ClientDisconnect
@@ -26,6 +26,16 @@ def origin_allowed(origin: str | None, host: str | None) -> bool:
         return urlsplit(origin).netloc.lower() == host.lower()
     except ValueError:
         return False
+
+
+def require_room_origin(request: Request, config: LoungeConfig) -> None:
+    origin = request.headers.get("origin")
+    if (
+        not config.auth.enabled
+        or not origin
+        or not origin_allowed(origin, request.headers.get("host"))
+    ):
+        raise HTTPException(403, "room login and a same-origin request are required")
 
 
 def client_ip(request: Request, config: LoungeConfig) -> str:

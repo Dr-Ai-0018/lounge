@@ -1,8 +1,10 @@
 import asyncio
 import base64
 import hashlib
+import json
 import sqlite3
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -11,10 +13,12 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
+from test_api import recv_until
 
 from lounge import auth, auth_http
 from lounge.api import create_app
 from lounge.auth import COOKIE_NAME, hash_password, matching_counter, totp_code, verify_password
+from lounge.avatars import MAX_IMAGE_BYTES
 from lounge.cli import main
 from lounge.config import ConfigError, LoungeConfig, MemberConfig, load_config
 from lounge.store import Store
@@ -25,6 +29,10 @@ PASSWORD = "客厅的密码"
 HOST = "https://lounge.test"
 SOCKET = "wss://lounge.test/ws"
 ORIGIN = {"origin": HOST}
+AVATAR = "/api/members/alex/avatar"
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jLZsAAAAASUVORK5CYII="
+)
 
 
 @pytest.fixture(scope="module")
@@ -107,6 +115,191 @@ def test_consolidation_requires_login_origin_and_opt_in(config, clock, tmp_path)
         result = client.post(endpoint, headers=ORIGIN)
         assert result.status_code == 200
         assert result.json() == {"status": "no_chat", "day": day}
+
+
+def test_avatar_mutations_require_login_and_origin(client, clock):
+    for method in ("PUT", "DELETE"):
+        assert client.request(method, AVATAR, headers=ORIGIN).status_code == 401
+    assert login(client, clock).status_code == 204
+    for method in ("PUT", "DELETE"):
+        assert client.request(method, AVATAR).status_code == 403
+        assert (
+            client.request(method, AVATAR, headers={"origin": "https://other.test"}).status_code
+            == 403
+        )
+        assert (
+            client.request(method, AVATAR.replace("alex", "unknown"), headers=ORIGIN).status_code
+            == 404
+        )
+
+
+def test_avatar_persistence_cleanup_and_broadcast(config, clock):
+    agent = MemberConfig(
+        id="willow",
+        display_name="Willow",
+        kind="agent",
+        adapter={"type": "command", "argv": ["cat"]},
+        avatar_emoji="🌙",
+    )
+    config = config.model_copy(update={"members": [*config.members, agent]})
+    endpoint = AVATAR.replace("alex", "willow")
+    with TestClient(create_app(config), base_url=HOST) as client:
+        assert login(client, clock).status_code == 204
+        with (
+            client.websocket_connect(SOCKET, headers=dict(ORIGIN)) as first,
+            client.websocket_connect(SOCKET, headers=dict(ORIGIN)) as second,
+        ):
+            for socket in (first, second):
+                members = recv_until(socket, "snapshot")["members"]
+                assert [m["avatar"] for m in members] == [None, {"type": "emoji", "emoji": "🌙"}]
+            response = client.put(
+                endpoint, headers={**ORIGIN, "Content-Type": "image/gif"}, content=PNG
+            )
+            assert response.status_code == 200
+            member = response.json()
+            filename = f"willow-{hashlib.sha256(PNG).hexdigest()}.png"
+            url = f"/avatars/{filename}"
+            assert member == {
+                "id": "willow",
+                "display_name": "Willow",
+                "kind": "agent",
+                "color": None,
+                "avatar": {"type": "image", "url": url},
+            }
+            for socket in (first, second):
+                assert recv_until(socket, "member.updated") == {
+                    "type": "member.updated",
+                    "member": member,
+                }
+        session = client.cookies[COOKIE_NAME]
+
+    with TestClient(create_app(config), base_url=HOST) as client:
+        image = client.get(url)
+        assert image.status_code == 200 and image.content == PNG
+        assert image.headers["content-type"] == "image/png"
+        assert image.headers["x-content-type-options"] == "nosniff"
+        assert image.headers["cache-control"] == "public, max-age=31536000, immutable"
+        assert client.get("/avatars/lounge.db").status_code == 404
+        assert client.get("/avatars/%2e%2e%2flounge.db").status_code == 404
+        client.cookies.set(COOKIE_NAME, session, domain="lounge.test", path="/")
+        with client.websocket_connect(SOCKET, headers=dict(ORIGIN)) as socket:
+            assert recv_until(socket, "snapshot")["members"][1] == member
+            replacement = client.put(endpoint, headers=ORIGIN, content=PNG + b"different")
+            next_url = replacement.json()["avatar"]["url"]
+            assert next_url != url and client.get(url).status_code == 404
+            assert recv_until(socket, "member.updated")["member"] == replacement.json()
+            same = client.put(endpoint, headers=ORIGIN, content=PNG + b"different")
+            assert same.json() == replacement.json() and client.get(next_url).status_code == 200
+            assert recv_until(socket, "member.updated")["member"] == same.json()
+            emoji = client.put(endpoint, headers=ORIGIN, json={"emoji": "👩🏽‍💻"})
+            assert emoji.json()["avatar"] == {"type": "emoji", "emoji": "👩🏽‍💻"}
+            assert recv_until(socket, "member.updated")["member"] == emoji.json()
+            assert client.get(next_url).status_code == 404
+            assert not list((config.server.data_dir / "avatars").iterdir())
+            assert client.put(AVATAR, headers=ORIGIN, json={"emoji": "🇨🇳"}).status_code == 200
+            assert recv_until(socket, "member.updated")["member"]["id"] == "alex"
+
+    with TestClient(create_app(config), base_url=HOST) as client:
+        client.cookies.set(COOKIE_NAME, session, domain="lounge.test", path="/")
+        with client.websocket_connect(SOCKET, headers=dict(ORIGIN)) as socket:
+            assert recv_until(socket, "snapshot")["members"][1] == emoji.json()
+            for path, expected in [(endpoint, {"type": "emoji", "emoji": "🌙"}), (AVATAR, None)]:
+                restored = client.delete(path, headers=ORIGIN)
+                assert restored.status_code == 200 and restored.json()["avatar"] == expected
+                assert recv_until(socket, "member.updated")["member"] == restored.json()
+
+
+def test_avatar_upload_formats_and_streaming_limit(client, clock):
+    assert login(client, clock).status_code == 204
+    for body, media_type in (
+        (b"\xff\xd8\xff\xe0", "image/jpeg"),
+        (b"GIF87a", "image/gif"),
+        (b"GIF89a", "image/gif"),
+        (b"RIFF\x12\x00\x00\x00WEBPVP8X", "image/webp"),
+    ):
+        response = client.put(
+            AVATAR, headers={**ORIGIN, "Content-Type": "application/json"}, content=body
+        )
+        assert response.status_code == 200
+        image = client.get(response.json()["avatar"]["url"])
+        assert image.headers["content-type"] == media_type and image.content == body
+    for body in (b"", b"<svg xmlns='http://www.w3.org/2000/svg'/>", b"RIFF1234WEBPxxxx"):
+        assert (
+            client.put(
+                AVATAR, headers={**ORIGIN, "Content-Type": "image/png"}, content=body
+            ).status_code
+            == 415
+        )
+
+    exact = PNG.ljust(MAX_IMAGE_BYTES, b"\x00")
+    response = client.put(AVATAR, headers=ORIGIN, content=exact)
+    assert response.status_code == 200
+    oversized = iter((exact[:512], exact[512:], b"!"))
+    assert client.put(AVATAR, headers=ORIGIN, content=oversized).status_code == 413
+    assert client.get(response.json()["avatar"]["url"]).content == exact
+
+
+def test_avatar_emoji_validation(client, clock):
+    assert login(client, clock).status_code == 204
+    for value in (
+        "",
+        "hello",
+        "🌙🌙",
+        "🌙 ",
+        "👩\u200d",
+        "\u200d",
+        "\ud800",
+        "👩" + "\u200d👩" * 16,
+        1,
+    ):
+        body = json.dumps({"emoji": value}).encode()
+        response = client.put(
+            AVATAR, headers={**ORIGIN, "Content-Type": "application/json"}, content=body
+        )
+        assert response.status_code == 422, value
+    for value in ("❤️", "👨‍👩‍👧‍👦", "🇨🇳", "1️⃣", "🏳️‍🌈", "👍🏽"):
+        response = client.put(AVATAR, headers=ORIGIN, json={"emoji": value})
+        assert response.json()["avatar"]["emoji"] == value
+
+
+def test_concurrent_avatar_replacements_keep_last_broadcast_image(client, clock, config):
+    assert login(client, clock).status_code == 204
+
+    def upload(suffix):
+        return client.put(AVATAR, headers=ORIGIN, content=PNG + suffix).json()
+
+    with client.websocket_connect(SOCKET, headers=dict(ORIGIN)) as socket:
+        recv_until(socket, "snapshot")
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            uploads = list(executor.map(upload, (b"first", b"second")))
+        updates = [recv_until(socket, "member.updated")["member"] for _ in uploads]
+        assert all(member in updates for member in uploads)
+        older, current = [member["avatar"]["url"] for member in updates]
+        assert client.get(older).status_code == 404
+        assert client.get(current).status_code == 200
+        assert [path.name for path in (config.server.data_dir / "avatars").iterdir()] == [
+            current.rsplit("/", 1)[1]
+        ]
+
+
+def test_failed_avatar_write_keeps_previous_image(client, clock, config, monkeypatch):
+    assert login(client, clock).status_code == 204
+    first = client.put(AVATAR, headers=ORIGIN, content=PNG).json()
+    current = first["avatar"]["url"]
+
+    async def fail_state_write(key, value):
+        raise sqlite3.OperationalError("simulated state write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client.app.state.store, "set_state", fail_state_write)
+        with pytest.raises(sqlite3.OperationalError):
+            client.put(AVATAR, headers=ORIGIN, content=PNG + b"replacement")
+
+    assert client.get(current).content == PNG
+    directory = config.server.data_dir / "avatars"
+    assert [path.name for path in directory.iterdir()] == [current.rsplit("/", 1)[1]]
+    assert client.delete(AVATAR, headers=ORIGIN).json()["avatar"] is None
+    assert not list(directory.iterdir())
 
 
 def test_password_hash_and_verification(password_hash):
