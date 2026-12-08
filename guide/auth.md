@@ -33,9 +33,11 @@ run (fail closed). `LOUNGE_TOKEN` is ignored when login is enabled.
 
 ## What is protected
 
-- Public: the built frontend (`/`, `/assets/*`) so the login page can load, and the auth
-  endpoints below.
+- Public: the built frontend (`/`, `/assets/*`) so the login page can load, uploaded
+  avatar images at their hashed `/avatars/*` URLs, and the auth endpoints below.
 - Everything else under `/api/` answers `401` without a valid session.
+- Changing a member's avatar also requires a matching Origin and enabled login.
+  See [member avatars](protocol.md#member-avatars).
 - `/ws` without a valid session: the handshake is accepted and then closed with code
   `4401`, so the page can tell "log in" apart from a network drop. The Origin check still
   applies first.

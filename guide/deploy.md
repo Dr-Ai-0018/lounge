@@ -1,7 +1,8 @@
 # Deploying
 
 Lounge is one process: a FastAPI server that serves the WebSocket API and the built
-frontend. It keeps everything in one SQLite file under `server.data_dir`.
+frontend. It keeps room state in SQLite and uploaded images in `avatars/`, both under
+`server.data_dir`.
 
 ## Build and run
 
@@ -43,6 +44,7 @@ page as `http://host/?token=...`).
 
 Back up `server.data_dir` (the database is in WAL mode; copy `lounge.db*` together or use
 `sqlite3 lounge.db ".backup copy.db"`). It contains every message — treat it as private.
+Include `avatars/` when backing up and restoring avatar overrides.
 
 ## Public access with login
 

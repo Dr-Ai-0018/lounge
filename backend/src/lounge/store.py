@@ -906,6 +906,9 @@ class Store:
     async def set_state(self, key: str, value: str) -> None:
         await self._run(lambda db: _set_state(db, key, value))
 
+    async def delete_state(self, key: str) -> None:
+        await self._run(lambda db: db.execute("DELETE FROM room_state WHERE key = ?", (key,)))
+
     async def get_or_create_state(self, key: str, create: Callable[[], str]) -> str:
         def op(db: sqlite3.Connection) -> str:
             db.execute("BEGIN IMMEDIATE")

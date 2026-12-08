@@ -19,7 +19,7 @@ The `check` command also validates persona files for each configured member.
 | --- | --- | --- |
 | `host` | `127.0.0.1` | bind address. Keep it on localhost unless a login-protected proxy sits in front |
 | `port` | `8790` | |
-| `data_dir` | `./data` | SQLite database lives here; created with mode 0700 |
+| `data_dir` | `./data` | holds the SQLite database and uploaded avatar files; created with mode 0700 |
 | `static_dir` | unset | built frontend to serve at `/`; unset uses `frontend/dist` from the checkout |
 
 ## `[room]`
@@ -60,6 +60,7 @@ active traces and Claude session cost baselines are exempt from cleanup.
 | `display_name` | yes | shown in the UI; `@display name` also mentions |
 | `kind` | yes | `human` or `agent`. This version needs exactly one human |
 | `color` | no | `#rrggbb` |
+| `avatar_emoji` | no | default avatar, one emoji such as `"🌙"` or `"👩🏽‍💻"`. A saved override takes precedence. Without either, the client shows the member's initial |
 | `nicknames` | no | what others usually call this member, e.g. `["big sis"]`; shown to woken agents |
 | `persona_file` | agents only | extra instructions given to the agent when it is woken |
 | `adapter` | agents only | how to wake the agent, see below |
