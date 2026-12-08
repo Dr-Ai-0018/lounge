@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from lounge.adapters import AdapterError, Delta, Final, build_adapter
+from lounge.adapters import AdapterError, CliEvent, Delta, Final, build_adapter
 from lounge.adapters.subprocess_util import Process
 from lounge.config import CommandAdapter as CommandAdapterConfig
 
@@ -30,7 +30,8 @@ async def collect(a, prompt="hi"):
 
 async def test_streams_and_finishes():
     events = await collect(adapter("echo"), "line one\nline two")
-    assert all(isinstance(e, Delta) for e in events[:-1]) and len(events) > 2
+    assert len([e for e in events if isinstance(e, Delta)]) > 1
+    assert events[-2] == CliEvent({"type": "process.exit", "returncode": 0, "stderr": ""})
     assert isinstance(events[-1], Final)
     assert events[-1].text.strip() == "heard: line two"
 
@@ -38,7 +39,7 @@ async def test_streams_and_finishes():
 async def test_multibyte_split_across_reads():
     events = await collect(adapter("utf8"))
     assert events[-1].text == "你好，客厅 🛋️"
-    assert "�" not in "".join(e.text for e in events[:-1])
+    assert "�" not in "".join(e.text for e in events if isinstance(e, Delta))
 
 
 async def test_nonzero_exit_raises_with_stderr():

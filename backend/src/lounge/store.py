@@ -14,9 +14,11 @@ import threading
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
+
+from .config import RunLogConfig
 
 T = TypeVar("T")
 
@@ -75,6 +77,25 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     expires_at REAL NOT NULL
 );
 """
+
+RUN_LOG_SCHEMA = """
+CREATE TABLE IF NOT EXISTS wake_run_traces (
+    run_id INTEGER PRIMARY KEY REFERENCES wake_runs(id) ON DELETE CASCADE,
+    payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS claude_session_costs (
+    session_id TEXT PRIMARY KEY,
+    total_usd REAL NOT NULL
+);
+"""
+
+
+def _save_trace(db: sqlite3.Connection, run_id: int, payload: str) -> None:
+    db.execute(
+        "INSERT INTO wake_run_traces (run_id, payload) VALUES (?, ?)"
+        " ON CONFLICT(run_id) DO UPDATE SET payload = excluded.payload",
+        (run_id, payload),
+    )
 
 
 @dataclass(frozen=True)
@@ -164,9 +185,10 @@ def _set_cursor(db: sqlite3.Connection, agent_id: str, last_seen_id: int) -> Non
 
 
 class Store:
-    def __init__(self, data_dir: Path) -> None:
+    def __init__(self, data_dir: Path, run_log: RunLogConfig | None = None) -> None:
         data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._run_log = run_log if run_log is not None else RunLogConfig()
         db_path = data_dir / "lounge.db"
         db_path.touch(mode=0o600, exist_ok=True)
         db_path.chmod(0o600)  # SQLite creates -wal/-shm with the database file's mode
@@ -176,6 +198,7 @@ class Store:
         self._db.execute("PRAGMA foreign_keys=ON")
         self._db.executescript(SCHEMA)
         self._migrate_wake_runs()
+        self._db.executescript(RUN_LOG_SCHEMA)
 
     def _migrate_wake_runs(self) -> None:
         db = self._db
@@ -442,6 +465,7 @@ class Store:
         counts_as_turn: bool = True,
         *,
         seen_through: int | None = None,
+        trace: str | None = None,
     ) -> None:
         def op(db: sqlite3.Connection) -> None:
             row = db.execute(
@@ -454,8 +478,68 @@ class Store:
                     "SELECT agent_id FROM wake_runs WHERE id = ?", (run_id,)
                 ).fetchone()[0]
                 _set_cursor(db, agent_id, seen_through)
+            if trace is not None and row.rowcount:
+                _save_trace(db, run_id, trace)
+                self._prune_run_traces(db)
 
         await self._run(op)
+
+    async def save_run_trace(self, run_id: int, payload: str) -> None:
+        await self._run(lambda db: _save_trace(db, run_id, payload))
+
+    def _prune_run_traces(self, db: sqlite3.Connection) -> None:
+        if self._run_log.retention_runs is not None:
+            db.execute(
+                "DELETE FROM wake_run_traces WHERE run_id IN ("
+                " SELECT run_id FROM wake_run_traces JOIN wake_runs ON id = run_id"
+                " WHERE status != 'running' ORDER BY run_id DESC LIMIT -1 OFFSET ?)",
+                (self._run_log.retention_runs,),
+            )
+        else:
+            cutoff = datetime.now(UTC) - timedelta(days=self._run_log.retention_days)
+            db.execute(
+                "DELETE FROM wake_run_traces WHERE run_id IN ("
+                " SELECT run_id FROM wake_run_traces JOIN wake_runs ON id = run_id"
+                " WHERE status != 'running' AND started_at < ?)",
+                (cutoff.isoformat(timespec="milliseconds"),),
+            )
+
+    async def prune_run_traces(self) -> None:
+        await self._run(self._prune_run_traces)
+
+    async def run_trace(self, run_id: int) -> dict[str, Any] | None:
+        def op(db: sqlite3.Connection) -> dict[str, Any] | None:
+            self._prune_run_traces(db)
+            row = db.execute(
+                "SELECT id, agent_id, trigger, started_at, finished_at, status, message_id,"
+                " cost_usd, error, payload FROM wake_run_traces"
+                " JOIN wake_runs ON id = run_id WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            run = dict(row)
+            payload = json.loads(run.pop("payload"))
+            return {"run": run, **payload}
+
+        return await self._run(op)
+
+    async def claude_cost_delta(self, session_id: str, total_usd: float) -> float | None:
+        def op(db: sqlite3.Connection) -> float | None:
+            db.execute("BEGIN IMMEDIATE")
+            previous = db.execute(
+                "SELECT total_usd FROM claude_session_costs WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            db.execute(
+                "INSERT INTO claude_session_costs (session_id, total_usd) VALUES (?, ?)"
+                " ON CONFLICT(session_id) DO UPDATE SET total_usd = excluded.total_usd",
+                (session_id, total_usd),
+            )
+            if previous is None or total_usd < previous[0]:
+                return None
+            return round(total_usd - previous[0], 6)
+
+        return await self._run(op)
 
     async def agent_turns_on(self, day: str, *, include_running: bool = True) -> int:
         """Count charged turns, optionally including reservations for active runs."""

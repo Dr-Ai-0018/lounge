@@ -95,6 +95,11 @@ class LimitsConfig(_Strict):
         return value
 
 
+class RunLogConfig(_Strict):
+    retention_days: int = Field(30, ge=1, le=36500)
+    retention_runs: int | None = Field(None, ge=1, le=2**63 - 1)
+
+
 class _AdapterBase(_Strict):
     timeout_seconds: float = Field(300, gt=0, le=3600)
     extra_args: list[str] = Field(default_factory=list)
@@ -159,6 +164,7 @@ class LoungeConfig(_Strict):
     auth: AuthConfig = Field(default_factory=AuthConfig)
     room: RoomConfig = Field(default_factory=RoomConfig)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
+    run_log: RunLogConfig = Field(default_factory=RunLogConfig)
     members: list[MemberConfig] = Field(min_length=1)
 
     @model_validator(mode="after")

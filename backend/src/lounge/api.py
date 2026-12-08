@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hmac
+import json
 import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, status
+from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect, status
+from fastapi import Path as PathParam
 from fastapi.staticfiles import StaticFiles
 
 from .auth import COOKIE_NAME, SESSION_CLOSE_CODE, Auth, require_credentials, session_digest
@@ -46,11 +48,12 @@ def member_view(config: LoungeConfig) -> list[dict[str, Any]]:
 def create_app(config: LoungeConfig) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        with contextlib.closing(Store(config.server.data_dir)) as store:
+        with contextlib.closing(Store(config.server.data_dir, config.run_log)) as store:
             if config.auth.enabled:
                 await require_credentials(store)
                 app.state.auth = Auth(store, config.auth.session_days)
             stale = await store.mark_stale_runs()
+            await store.prune_run_traces()
             if stale:
                 log.warning(
                     "marked %d wake runs left over from a previous crash as interrupted", stale
@@ -77,6 +80,21 @@ def create_app(config: LoungeConfig) -> FastAPI:
     @app.get("/api/health")
     async def health() -> dict[str, bool]:
         return {"ok": True}
+
+    @app.get("/api/runs/{run_id}/trace")
+    async def run_trace(run_id: Annotated[int, PathParam(ge=1, le=2**63 - 1)]) -> Response:
+        headers = {"Cache-Control": "no-store"}
+        if not config.auth.enabled:
+            return Response(status_code=403, headers=headers)
+        store: Store = app.state.store
+        trace = await store.run_trace(run_id)
+        if trace is None:
+            return Response(status_code=404, headers=headers)
+        return Response(
+            json.dumps(trace, separators=(",", ":")),
+            media_type="application/json",
+            headers=headers,
+        )
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:

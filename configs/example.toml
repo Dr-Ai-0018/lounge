@@ -17,6 +17,10 @@ timezone = "UTC"            # when the daily counter resets
 history_page_size = 50
 max_message_chars = 20000
 
+[run_log]
+retention_days = 30
+# retention_runs = 1000    # use a room-wide count instead of an age limit
+
 [[members]]
 id = "alex"
 display_name = "Alex"

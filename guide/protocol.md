@@ -123,3 +123,70 @@ replying to or reacting on a missing message, an emoji outside `room.reactions`,
 
 `typing` keeps listing everyone who is busy — humans typing and agents that are thinking or
 typing — so a client that ignores `activity` still shows something sensible.
+
+## Run trace
+
+Fetch `GET /api/runs/{run_id}/trace` with the room's login cookie. Use `Run.id` from
+`runs.list` or `run_id` from an agent's `message.created`. The response is private
+(`Cache-Control: no-store`).
+
+- `200` returns a JSON trace. `run` is the **Run** object above with an additional
+  `agent_id`. An active run has `status: "running"`.
+- `401` means the session is missing or expired. `403` means room login is disabled.
+- `404` means a trace is unavailable. This covers unknown runs, runs predating trace
+  collection, and traces removed by retention. A run whose first checkpoint has yet to
+  be written can also return `404`.
+- `422` means the path parameter is outside the positive signed 64-bit integer range
+  or is malformed.
+
+```json
+{
+  "run": {
+    "id": 7, "agent_id": "willow", "trigger": "human",
+    "started_at": "2026-12-08T12:00:00.000+00:00",
+    "finished_at": "2026-12-08T12:00:01.000+00:00",
+    "status": "pass", "message_id": null, "cost_usd": null, "error": null
+  },
+  "duration_ms": 1000,
+  "truncated": false,
+  "steps": [
+    {
+      "name": "generate", "offset_ms": 0, "duration_ms": 990, "status": "ok", "error": null,
+      "prompt": "hello", "prompt_bytes": 5, "prompt_truncated": false,
+      "cost_usd": null, "reported_total_cost_usd": null,
+      "usage": {"input_tokens": 100, "output_tokens": 4, "cache_read_input_tokens": 70},
+      "events": [{"offset_ms": 1, "data": {"type": "turn.started"}}],
+      "events_omitted": 0
+    },
+    {
+      "name": "deliver", "offset_ms": 991, "duration_ms": 9, "status": "ok", "error": null,
+      "cost_usd": null, "reported_total_cost_usd": null, "usage": null,
+      "events": [], "events_omitted": 0
+    }
+  ]
+}
+```
+
+- `steps` are ordered: `generate`, optional `recheck` (new messages arrived before
+  sending), then `deliver` if generation completed. The generation steps include the
+  prompt passed to the adapter. `prompt_bytes` is the original UTF-8 length.
+- Timing uses milliseconds. A step's `offset_ms` is relative to the beginning of the
+  run and an event's `offset_ms` is relative to its step. `duration_ms` is nullable.
+  Step statuses are `running`, `ok`, `timeout`, `error` and `interrupted`.
+  Traces are checkpointed at step boundaries and when the run finishes. After a crash,
+  the last checkpoint may still show a running step with incomplete events, while
+  `run.status` is `interrupted`.
+- Event `data` follows the CLI's JSON schema, including tool calls, commands and
+  results when reported. Command adapters emit `stdout` events with `text`. CLI exits
+  emit `process.exit` with `returncode` and the captured `stderr` tail. Delivery
+  emits `message` with `message_id`, or `reaction` with `message_id` and `emoji`.
+- Usage is per generation step. It can contain `input_tokens`, `output_tokens`,
+  `cache_read_input_tokens` and `cache_write_input_tokens`. Missing keys mean the CLI
+  supplied no count. Claude's input count excludes the cache counts. Codex's cached
+  input is part of its input count. Codex cost stays `null`.
+- A Claude step can have a `reported_total_cost_usd` even when its `cost_usd` is
+  `null`. The first report for a session establishes a baseline. `run.cost_usd`
+  sums the available step costs and is `null` when none are known.
+- `truncated` flags omitted content. Long prompts keep their prefix and set
+  `prompt_truncated`. Oversized or excess events increment that step's
+  `events_omitted`. Timings and available usage and cost remain recorded.

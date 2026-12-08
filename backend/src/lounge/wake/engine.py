@@ -20,13 +20,13 @@ import asyncio
 import logging
 from asyncio import sleep
 from collections.abc import Coroutine
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from random import uniform
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from ..adapters import Adapter, AdapterError, Delta, Final, build_adapter
+from ..adapters import Adapter, AdapterError, CliEvent, Delta, Final, build_adapter
 from ..chat import ChatError, ChatService
 from ..config import LoungeConfig, MemberConfig
 from ..hub import Hub
@@ -40,6 +40,7 @@ from .prompt import (
     parse_reactions,
     parse_reply,
 )
+from .trace import RunTrace, TraceStep
 
 log = logging.getLogger(__name__)
 
@@ -59,6 +60,7 @@ class _PendingWake:
 @dataclass
 class _ActiveRun:
     quiet: bool
+    trace: RunTrace = field(default_factory=RunTrace)
     sending: bool = False
     interruption: str | None = None
     wait: asyncio.Task[Final] | asyncio.Task[None] | None = None
@@ -323,7 +325,7 @@ class WakeEngine:
             deadline = asyncio.get_running_loop().time() + timeout
             persona = self._read_persona(agent)
             prompt = build_prompt(self.config, agent, messages, persona, turns_left)
-            draft = await self._generate(agent.id, run, prompt, deadline)
+            draft = await self._generate(agent, run_id, run, "generate", prompt, deadline)
             incoming = await self.store.messages_after(upto or 0)
             incoming = [message for message in incoming if message.author != agent.id]
             text = draft
@@ -331,13 +333,15 @@ class WakeEngine:
                 run.check_interruption()
                 run.rechecked_through = incoming[-1].id
                 prompt = build_recheck_prompt(self.config, incoming, draft)
-                decision = await self._generate(agent.id, run, prompt, deadline)
+                decision = await self._generate(agent, run_id, run, "recheck", prompt, deadline)
                 if decision.strip() != SEND_MARKER:
                     text = decision
                     messages = incoming
 
             run.check_interruption()
-            counts_as_turn = await self._respond(agent, run_id, run, messages, text)
+            with run.trace.step("deliver") as step:
+                await self.store.save_run_trace(run_id, run.trace.dump())
+                counts_as_turn = await self._respond(agent, run_id, run, messages, text, step)
             status = "ok" if run.last_message else "pass"
             seen = run.rechecked_through or upto
         except TimeoutError:
@@ -349,7 +353,7 @@ class WakeEngine:
             else:
                 status, error = "interrupted", run.interruption or "lounge shut down"
         except Exception as exc:  # noqa: BLE001 - record failed runs and discard their drafts
-            error = str(exc)
+            error = run.trace.error_text(str(exc))
             if not isinstance(exc, AdapterError):
                 log.exception("reply processing for %s failed", agent.id)
         if error is not None:
@@ -364,6 +368,7 @@ class WakeEngine:
                 error=error,
                 counts_as_turn=counts_as_turn,
                 seen_through=run.rechecked_through or (upto if run.last_message else seen),
+                trace=run.trace.dump(finished=True),
             )
             if status != "ok":
                 self._discard(agent.id, run_id, reason="stopped" if status == "stopped" else None)
@@ -386,6 +391,7 @@ class WakeEngine:
         run: _ActiveRun,
         messages: list[Message],
         text: str,
+        step: TraceStep,
     ) -> bool:
         text, reactions = parse_reactions(text)
         body, ended = parse_reply(text)
@@ -400,13 +406,20 @@ class WakeEngine:
                 await self.chat.react(agent.id, target, emoji)
             except ChatError:
                 continue  # Invalid emoji and missing targets are quiet no-ops for agents.
+            step.event({"type": "reaction", "message_id": target, "emoji": emoji})
         run.check_interruption()
         if bubbles:
-            await self._post_bubbles(agent.id, run_id, run, bubbles, ended)
+            await self._post_bubbles(agent.id, run_id, run, bubbles, ended, step)
         return bool(bubbles) or not reactions
 
     async def _post_bubbles(
-        self, agent_id: str, run_id: int, run: _ActiveRun, bubbles: list[str], ended: bool
+        self,
+        agent_id: str,
+        run_id: int,
+        run: _ActiveRun,
+        bubbles: list[str],
+        ended: bool,
+        step: TraceStep,
     ) -> None:
         mentions: set[str] = set()
         run.sending = True
@@ -428,32 +441,45 @@ class WakeEngine:
                 notify_listeners=False,
             )
             run.last_message = message
+            step.event({"type": "message", "message_id": message.id})
             mentions.update(message.meta.get("mentions", []))
         run.sending = False
         await self.chat.notify_listeners(
             replace(message, meta={**message.meta, "mentions": sorted(mentions)})
         )
 
-    async def _generate(self, agent_id: str, run: _ActiveRun, prompt: str, deadline: float) -> str:
-        self.hub.set_activity(agent_id, "thinking")
-        final = await run.wait_for(self._stream(agent_id, prompt, deadline))
-        cost = await self._run_cost(agent_id, final)
-        if cost is not None:
-            run.cost_usd = round((run.cost_usd or 0) + cost, 6)
-        return final.text
+    async def _generate(
+        self,
+        agent: MemberConfig,
+        run_id: int,
+        run: _ActiveRun,
+        name: str,
+        prompt: str,
+        deadline: float,
+    ) -> str:
+        self.hub.set_activity(agent.id, "thinking")
+        with run.trace.step(name, prompt) as step:
+            await self.store.save_run_trace(run_id, run.trace.dump())
+            run.check_interruption()
+            try:
+                final = await run.wait_for(self._stream(agent.id, prompt, deadline, step))
+                if final.cost_is_cumulative:
+                    step.cumulative_cost_usd = final.cost_usd
+                else:
+                    step.data["cost_usd"] = final.cost_usd
+                return final.text
+            finally:
+                if (total := step.cumulative_cost_usd) is not None:
+                    step.data["reported_total_cost_usd"] = total
+                    session_id = step.session_id or getattr(agent.adapter, "session_id", None)
+                    if session_id is not None:
+                        step.data["cost_usd"] = await self.store.claude_cost_delta(
+                            session_id, total
+                        )
+                if (cost := step.data["cost_usd"]) is not None:
+                    run.cost_usd = round((run.cost_usd or 0) + cost, 6)
 
-    async def _run_cost(self, agent_id: str, final: Final) -> float | None:
-        if final.cost_usd is None or not final.cost_is_cumulative:
-            return final.cost_usd
-        key = f"cost_total:{agent_id}"
-        previous = await self.store.get_state(key)
-        await self.store.set_state(key, repr(final.cost_usd))
-        if previous is None:
-            return None  # no baseline yet; the first total includes the session's history
-        delta = final.cost_usd - float(previous)
-        return round(delta, 6) if delta >= 0 else None
-
-    async def _stream(self, agent_id: str, prompt: str, deadline: float) -> Final:
+    async def _stream(self, agent_id: str, prompt: str, deadline: float, step: TraceStep) -> Final:
         final = None
         markers = MarkerFilter()
         started = False
@@ -463,6 +489,13 @@ class WakeEngine:
                     if not started and markers.feed(event.text).strip():
                         started = True
                         self.hub.set_activity(agent_id, "typing")
+                elif isinstance(event, CliEvent):
+                    step.event(event.data)
+                    if event.usage is not None:
+                        step.data["usage"] = event.usage
+                    if event.cumulative_cost_usd is not None:
+                        step.cumulative_cost_usd = event.cumulative_cost_usd
+                        step.session_id = event.session_id
                 else:
                     final = event
         if final is None:

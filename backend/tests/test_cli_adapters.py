@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from lounge.adapters import AdapterError, Delta, Final, build_adapter
+from lounge.adapters import AdapterError, CliEvent, Delta, Final, build_adapter
 from lounge.adapters.claude_cli import build_argv as claude_argv
 from lounge.config import ClaudeCliAdapter, CodexCliAdapter
 
@@ -46,9 +46,16 @@ open(os.environ["ARGV_LOG"], "w").write(json.dumps({{"argv": sys.argv[1:], "prom
 print(json.dumps({{"type": "system", "subtype": "init"}}))
 print("not json")
 print({stream("Hel")!r}); print({stream("lo")!r})
-print(json.dumps({{"type": "assistant", "message": {{}}}}))
+print(json.dumps({{"type": "assistant", "message": {{"content": [
+    {{"type": "tool_use", "name": "Bash", "input": {{"command": "pwd"}}}}
+]}}}}))
+print(json.dumps({{"type": "user", "message": {{"content": [
+    {{"type": "tool_result", "content": "/test"}}
+]}}}}))
 print(json.dumps({{"type": "result", "subtype": "success", "is_error": False,
-                  "result": "Hello", "total_cost_usd": 0.0123}}))
+                  "result": "Hello", "total_cost_usd": 0.0123, "session_id": "sess-1",
+                  "usage": {{"input_tokens": 5, "output_tokens": 2,
+                             "cache_read_input_tokens": 10, "cache_creation_input_tokens": 3}}}}))
 """
 
 
@@ -65,6 +72,17 @@ async def test_claude_streams_deltas_and_uses_result(tmp_path, monkeypatch):
     events = await collect(build_adapter(cfg), "the prompt")
     assert [e.text for e in events if isinstance(e, Delta)] == ["Hel", "lo"]
     assert events[-1] == Final("Hello", cost_usd=0.0123, cost_is_cumulative=True)
+    cli = {e.data["type"]: e for e in events if isinstance(e, CliEvent)}
+    assert cli["assistant"].data["message"]["content"][0]["input"]["command"] == "pwd"
+    assert cli["user"].data["message"]["content"][0]["content"] == "/test"
+    assert cli["result"].session_id == "sess-1"
+    assert cli["result"].cumulative_cost_usd == 0.0123
+    assert cli["result"].usage == {
+        "input_tokens": 5,
+        "output_tokens": 2,
+        "cache_read_input_tokens": 10,
+        "cache_write_input_tokens": 3,
+    }
     seen = json.loads(log.read_text())
     assert seen["prompt"] == "the prompt"
     assert seen["cwd"] == str(tmp_path)
@@ -110,8 +128,11 @@ open(os.environ["ARGV_LOG"], "w").write(json.dumps({"argv": args, "prompt": prom
 out = args[args.index("-o") + 1]
 print(json.dumps({"type": "thread.started", "thread_id": "t"}))
 print(json.dumps({"type": "item.completed", "item": {"type": "reasoning", "text": "hmm"}}))
+print(json.dumps({"type": "item.completed", "item": {"type": "command_execution",
+                  "command": "pwd", "aggregated_output": "/test", "exit_code": 0}}))
 print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Hi!"}}))
-print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10,
+                  "cached_input_tokens": 4, "output_tokens": 2}}))
 open(out, "w").write("Hi!\\n")
 """
 
@@ -126,7 +147,16 @@ async def test_codex_reads_reply_file(tmp_path, monkeypatch):
         executable=fake_exe(tmp_path, CODEX_OK),
     )
     events = await collect(build_adapter(cfg), "the prompt")
-    assert events == [Delta("Hi!"), Final("Hi!")]
+    assert [e for e in events if not isinstance(e, CliEvent)] == [Delta("Hi!"), Final("Hi!")]
+    cli = [e for e in events if isinstance(e, CliEvent)]
+    command = next(e.data["item"] for e in cli if e.data.get("item", {}).get("command"))
+    assert command["command"] == "pwd" and command["aggregated_output"] == "/test"
+    completed = next(e for e in cli if e.data["type"] == "turn.completed")
+    assert completed.usage == {
+        "input_tokens": 10,
+        "cache_read_input_tokens": 4,
+        "output_tokens": 2,
+    }
     seen = json.loads(log.read_text())
     assert seen["prompt"] == "the prompt"
     argv = seen["argv"]

@@ -6,12 +6,12 @@ from ..config import AdapterConfig
 from ..config import ClaudeCliAdapter as ClaudeCliConfig
 from ..config import CodexCliAdapter as CodexCliConfig
 from ..config import CommandAdapter as CommandAdapterConfig
-from .base import Adapter, AdapterError, AdapterEvent, Delta, Final
+from .base import Adapter, AdapterError, AdapterEvent, CliEvent, Delta, Final
 from .claude_cli import ClaudeCliAdapter
 from .codex_cli import CodexCliAdapter
 from .command import CommandAdapter
 
-__all__ = ["Adapter", "AdapterError", "AdapterEvent", "Delta", "Final", "build_adapter"]
+__all__ = ["Adapter", "AdapterError", "AdapterEvent", "CliEvent", "Delta", "Final", "build_adapter"]
 
 
 def build_adapter(config: AdapterConfig) -> Adapter:

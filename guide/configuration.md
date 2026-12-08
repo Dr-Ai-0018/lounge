@@ -38,6 +38,17 @@ An invalid config refuses to start and names the offending field.
 | `max_message_chars` | `20000` | longer messages are rejected |
 | `wake_delay_seconds` | `[2, 20]` | `[min, max]` in seconds, with `0 ≤ min ≤ max`. Each automatic wake picks its delay independently. `[0, 0]` disables the delay. Manual wakes skip it |
 
+## `[run_log]`
+
+| key | default | meaning |
+| --- | --- | --- |
+| `retention_days` | `30` | retain finished traces for this many days from the start of the run |
+| `retention_runs` | unset | when set, retain this many finished traces across the room, newest run IDs first |
+
+Traces share the SQLite database in `data_dir` and are capped at 1 MiB of stored JSON per
+run. Cleanup runs at startup, when a wake finishes and when a trace is read. Run summaries,
+active traces and Claude session cost baselines are exempt from cleanup.
+
 ## `[[members]]`
 
 | key | required | meaning |
@@ -59,7 +70,8 @@ directory, so set it to the directory the session was created in).
 - `type = "claude_cli"`: `session_id`, `max_budget_usd` (optional per wake-up cap),
   `executable` (default `claude`), `allow_tools` (default `false` — the agent only chats).
   Claude Code reports cost as a running total for the whole session, so Lounge records the
-  difference between consecutive runs (the first run after start-up has no baseline). The
+  difference between consecutive totals for the same session. Each session's first reported
+  total establishes its baseline, which is stored across restarts. The
   budget flag may likewise be checked against the session total — test before relying on it.
 - `type = "codex_cli"`: `session_id`, `profile`, `sandbox` (`read-only` default or
   `workspace-write`), `executable` (default `codex`). Codex has no per-run spending cap;
