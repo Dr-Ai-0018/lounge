@@ -13,6 +13,7 @@ from lounge.config import LoungeConfig, RhythmConfig, RunLogConfig, ScheduleConf
 from lounge.hub import Hub
 from lounge.store import Store
 from lounge.wake import engine as wake_module
+from lounge.wake import schedule_jitter
 from lounge.wake.engine import WakeEngine
 from lounge.wake.schedule import DailySchedule
 
@@ -59,12 +60,13 @@ class SessionScript:
 
 
 class PassScript:
-    def __init__(self):
+    def __init__(self, *replies):
         self.prompts = []
+        self.replies = iter(replies)
 
     async def run(self, prompt):
         self.prompts.append(prompt)
-        yield Final("[[pass]]")
+        yield Final(next(self.replies, "[[pass]]"))
 
 
 def config_for(tmp_path, *, turns=20, **agent_config):
@@ -373,3 +375,353 @@ async def test_clock_tick_updates_status_and_releases_resting_wake(tmp_path, clo
             assert len(adapter.prompts) == 1
         finally:
             await engine.close()
+
+
+@pytest.mark.parametrize(
+    "bedtime",
+    [
+        ["21:30"],
+        ["21:30", "24:00"],
+        ["21:30", "21:30"],
+        ["02:30", "21:30"],
+        ["21:30", "08:30"],
+    ],
+)
+def test_bedtime_rejects_invalid_ranges(bedtime):
+    with pytest.raises(ValidationError, match="bedtime"):
+        ScheduleConfig(online=["08:30-13:30", "14:30-00:30"], bedtime=bedtime)
+
+
+def test_bedtime_requires_online_windows():
+    with pytest.raises(ValidationError, match="bedtime needs online"):
+        ScheduleConfig(bedtime=["21:30", "02:30"])
+
+
+def test_bedtime_cutoff_in_a_repeated_hour_stays_asleep():
+    schedule = DailySchedule(["08:30-13:30", "14:30-00:30"], ("21:30", "01:30"))
+    tz = ZoneInfo("America/New_York")
+    cutoff = datetime(2026, 11, 1, 1, 30, tzinfo=tz)
+    repeated = datetime(2026, 11, 1, 1, 15, tzinfo=tz, fold=1)
+    assert not schedule.online(repeated)
+    assert schedule.asleep_at(repeated).isoformat() == cutoff.isoformat()
+    assert schedule.next_online(repeated).isoformat() == "2026-11-01T08:30:00-05:00"
+
+
+@pytest.mark.parametrize("reply", ["晚安。 [[sleep]]", "[[sleep]]"])
+async def test_chosen_bedtime_survives_restart_and_skims_at_wake(tmp_path, clock, reply):
+    config = config_for(
+        tmp_path,
+        schedule={"online": ["14:30-00:30", "08:30-13:30"], "bedtime": ["21:30", "02:30"]},
+    )
+    adapter = PassScript(reply)
+    with closing(Store(config.server.data_dir, RunLogConfig(retention_runs=10))) as store:
+        chat, engine = room(config, store, adapter)
+        await chat.post("person", "还醒着吗 @Reader")
+        await engine.idle()
+        assert "现在 22:00，想睡了可以带 [[sleep]]。" in adapter.prompts[0]
+        sent = [
+            message.body for message in await store.messages_after(0) if message.author == "reader"
+        ]
+        assert sent == (["晚安"] if reply.startswith("晚安") else [])
+        run = (await store.recent_runs("reader", 1))[0]
+        trace = await store.run_trace(run["id"])
+        delivery = trace["steps"][-1]["events"]
+        assert delivery[0]["data"] == {"type": "sleep", "asleep_at": clock.now.isoformat()}
+        asleep = (await engine.stats_snapshot())["schedule"]["reader"]
+        assert asleep == {
+            "online": False,
+            "asleep_at": "2026-01-06T22:00:00+00:00",
+            "next_online_at": "2026-01-07T08:30:00+00:00",
+        }
+        assert engine.schedule_view(clock.now)["peer"]["online"]
+        await engine.close()
+
+    clock.advance(hours=3)
+    with closing(Store(config.server.data_dir)) as store:
+        chat, engine = room(config, store, adapter)
+        await engine.load_room_state()
+        assert engine.schedule_view(clock.now)["reader"] == asleep
+        with pytest.raises(AdapterError, match="resting"):
+            await engine.wake("reader")
+        await chat.post("person", "Kept mention @Reader")
+        for index in range(32):
+            await chat.post("person", f"Overnight {index:02}")
+        await engine.idle()
+        assert len(adapter.prompts) == 1
+
+        clock.advance(hours=7, minutes=30)
+        await engine._release_deferred(clock.now)
+        await engine.idle()
+        assert len(adapter.prompts) == 2
+        prompt = adapter.prompts[1]
+        assert (
+            "Kept mention" in prompt and "Overnight 31" in prompt and "Overnight 00" not in prompt
+        )
+        assert "没细看" in prompt and "[[sleep]]" not in prompt
+        assert engine.schedule_view(clock.now)["reader"] == {"online": True, "next_online_at": None}
+        await engine.close()
+
+
+@pytest.mark.parametrize("bedtime", [None, ["21:30", "02:30"]])
+async def test_sleep_marker_is_ignored_early_or_without_bedtime(tmp_path, clock, bedtime):
+    clock.advance(minutes=-31)
+    config = config_for(tmp_path, schedule={"online": ["08:30-00:30"], "bedtime": bedtime})
+    adapter = PassScript("[[sleep]]")
+    with closing(Store(config.server.data_dir, RunLogConfig(retention_runs=10))) as store:
+        chat, engine = room(config, store, adapter)
+        await chat.post("person", "你好 @Reader")
+        await engine.idle()
+        assert "[[sleep]]" not in adapter.prompts[0]
+        assert engine.schedule_view(clock.now)["reader"]["online"]
+        assert await store.get_state("asleep:reader") is None
+        assert not [
+            message for message in await store.messages_after(0) if message.author == "reader"
+        ]
+        run = (await store.recent_runs("reader", 1))[0]
+        trace = await store.run_trace(run["id"])
+        assert trace["steps"][-1]["events"][0]["data"] == {"type": "sleep", "asleep_at": None}
+        await engine.close()
+
+
+async def test_bedtime_clock_cutoff_needs_no_wake(tmp_path, clock, monkeypatch):
+    config = config_for(
+        tmp_path,
+        schedule={"online": ["08:30-13:30", "14:30-00:30"], "bedtime": ["21:30", "02:30"]},
+    )
+    ticks = asyncio.Queue()
+
+    async def wait_for_tick(seconds):
+        assert seconds == 60
+        tick = asyncio.Event()
+        ticks.put_nowait(tick)
+        await tick.wait()
+
+    monkeypatch.setattr(wake_module, "sleep", wait_for_tick)
+    adapter = PassScript()
+    with closing(Store(config.server.data_dir)) as store:
+        _, engine = room(config, store, adapter)
+        events = []
+        monkeypatch.setattr(engine.hub, "broadcast", events.append)
+        clock.advance(hours=4, minutes=29)
+        await engine.load_room_state()
+        try:
+            tick = await asyncio.wait_for(ticks.get(), 1)
+            assert engine.schedule_view(clock.now)["reader"]["online"]
+            clock.advance(minutes=1)
+            tick.set()
+            await asyncio.wait_for(ticks.get(), 1)
+            assert (await engine.stats_snapshot())["schedule"]["reader"] == {
+                "online": False,
+                "asleep_at": "2026-01-07T02:30:00+00:00",
+                "next_online_at": "2026-01-07T08:30:00+00:00",
+            }
+            assert events[-1]["type"] == "schedule.updated"
+            assert events[-1]["schedule"]["reader"]["asleep_at"] == clock.now.isoformat()
+            assert not adapter.prompts
+        finally:
+            await engine.close()
+
+    with closing(Store(config.server.data_dir)) as store:
+        _, engine = room(config, store, adapter)
+        await engine.load_room_state()
+        assert engine.schedule_view(clock.now)["reader"]["asleep_at"] == clock.now.isoformat()
+        await engine.close()
+
+
+@pytest.mark.parametrize("jitter", [0, 60])
+async def test_run_finishing_after_cutoff_leaves_overnight_messages_unread(
+    tmp_path, clock, monkeypatch, jitter
+):
+    monkeypatch.setattr(schedule_jitter, "randbelow", lambda size: 0)
+    config = config_for(
+        tmp_path,
+        schedule={
+            "online": ["08:30-00:30"],
+            "bedtime": ["21:30", "02:30"],
+            "drowsy_jitter_minutes": jitter,
+        },
+    )
+    started = asyncio.Event()
+    deliver = asyncio.Event()
+
+    class LateReply(PassScript):
+        async def run(self, prompt):
+            self.prompts.append(prompt)
+            if len(self.prompts) == 1:
+                started.set()
+                await deliver.wait()
+                yield Final("晚安")
+            else:
+                yield Final("[[pass]]")
+
+    adapter = LateReply()
+    clock.advance(hours=1 if jitter else 4, minutes=29)
+    with closing(Store(config.server.data_dir)) as store:
+        chat, engine = room(config, store, adapter)
+        try:
+            last = await chat.post("person", "Before cutoff @Reader")
+            await asyncio.wait_for(started.wait(), 1)
+            assert not adapter.prompts[0].startswith("刚醒")
+            clock.advance(minutes=1)
+            await chat.post("person", "After cutoff @Reader")
+            deliver.set()
+            await engine.idle()
+
+            assert len(adapter.prompts) == 1
+            assert await store.get_cursor("reader") == last.id
+            assert await store.get_state("deferred:reader") == "human"
+            assert (await store.messages_after(0))[-1].body == "晚安"
+
+            clock.advance(hours=9 if jitter else 6)
+            await engine._release_deferred(clock.now)
+            await engine.idle()
+            assert len(adapter.prompts) == 2
+            assert "After cutoff" in adapter.prompts[1]
+            if jitter:
+                assert adapter.prompts[1].startswith("刚醒，夜里攒了 1 条消息。")
+        finally:
+            deliver.set()
+            await engine.close()
+
+
+@pytest.mark.parametrize(
+    ("settings", "field"),
+    [
+        ({"drowsy_jitter_minutes": 60}, "drowsy_jitter_minutes"),
+        ({"wake_jitter_minutes": 20}, "wake_jitter_minutes"),
+        ({"wake_jitter_minutes": -1}, "wake_jitter_minutes"),
+        ({"wake_jitter_minutes": True}, "wake_jitter_minutes"),
+    ],
+)
+def test_schedule_jitter_requires_matching_windows_and_nonnegative_minutes(settings, field):
+    with pytest.raises(ValidationError, match=field):
+        ScheduleConfig(**settings)
+
+
+@pytest.mark.parametrize("take_latest", [False, True])
+async def test_drowsy_cutoff_is_clamped_to_the_bedtime_range(tmp_path, monkeypatch, take_latest):
+    monkeypatch.setattr(schedule_jitter, "randbelow", lambda size: size - 1 if take_latest else 0)
+    schedule = schedule_jitter.JitteredSchedule(
+        ["08:30-13:30", "14:30-00:30"], ("23:45", "00:45"), 60, 0, UTC
+    )
+    cutoff = datetime(2026, 1, 7, 0, 45, tzinfo=UTC) if take_latest else datetime(
+        2026, 1, 6, 23, 45, tzinfo=UTC
+    )
+    with closing(Store(tmp_path)) as store:
+        await schedule.prepare(store, "reader", cutoff.date())
+        assert schedule.online(cutoff - timedelta(minutes=1))
+        assert schedule.drowsy(cutoff - timedelta(minutes=30))
+        assert not schedule.drowsy(cutoff - timedelta(minutes=31))
+        assert schedule.asleep_at(cutoff) == cutoff
+        assert not schedule.can_sleep(cutoff)
+
+
+async def test_jitter_survives_restart_and_counts_only_the_night_in_the_first_wake(
+    tmp_path, clock, monkeypatch
+):
+    monkeypatch.setattr(schedule_jitter, "randbelow", lambda size: 0 if size == 121 else size - 1)
+    config = config_for(
+        tmp_path,
+        schedule={
+            "online": ["14:30-00:30", "08:30-13:30"],
+            "bedtime": ["21:30", "02:30"],
+            "drowsy_jitter_minutes": 60,
+            "wake_jitter_minutes": 20,
+        },
+    )
+    adapter = PassScript()
+    with closing(Store(config.server.data_dir)) as store:
+        chat, engine = room(config, store, adapter)
+        try:
+            clock.advance(minutes=59)
+            await engine.load_room_state()
+            await engine.wake("reader")
+            await engine.idle()
+            assert "有点困了" not in adapter.prompts[-1]
+            clock.advance(minutes=1)
+            await engine.wake("reader")
+            await engine.idle()
+            assert "现在 23:00，想睡了可以带 [[sleep]]。有点困了。" in adapter.prompts[-1]
+
+            clock.advance(minutes=29)
+            await store.add_message("person", "Still awake")
+            clock.advance(minutes=1)
+            await chat.post("person", "# Night mention @Reader")
+            for index in range(34):
+                await chat.post("person", f"Night {index:02}")
+            await store.add_message("reader", "A reply already in flight")
+            await engine.idle()
+            assert len(adapter.prompts) == 2
+            asleep = engine.schedule_view(clock.now)["reader"]
+            assert asleep == {
+                "online": False,
+                "asleep_at": "2026-01-06T23:30:00+00:00",
+                "next_online_at": "2026-01-07T08:50:00+00:00",
+            }
+        finally:
+            await engine.close()
+
+    def unexpected_draw(size):
+        raise AssertionError(f"repeated draw of size {size}")
+
+    monkeypatch.setattr(schedule_jitter, "randbelow", unexpected_draw)
+    with closing(Store(config.server.data_dir)) as store:
+        _, engine = room(config, store, adapter)
+        try:
+            await engine.load_room_state()
+            assert engine.schedule_view(clock.now)["reader"] == asleep
+            monkeypatch.setattr(schedule_jitter, "randbelow", lambda size: size // 2)
+            clock.advance(hours=9, minutes=19)
+            with pytest.raises(AdapterError, match="resting"):
+                await engine.wake("reader")
+            clock.advance(minutes=1)
+            await store.add_message("person", "Morning already")
+            await engine._release_deferred(clock.now)
+            await engine.idle()
+            assert adapter.prompts[-1].startswith("刚醒，夜里攒了 35 条消息。\n\n")
+            assert "中间还有 6 条没细看" in adapter.prompts[-1]
+            assert "Morning already" in adapter.prompts[-1]
+        finally:
+            await engine.close()
+
+    with closing(Store(config.server.data_dir)) as store:
+        _, engine = room(config, store, adapter)
+        try:
+            await engine.load_room_state()
+            await engine.wake("reader")
+            await engine.idle()
+            assert not adapter.prompts[-1].startswith("刚醒")
+            clock.advance(hours=4, minutes=40)
+            assert engine.schedule_view(clock.now)["reader"] == {
+                "online": False,
+                "next_online_at": "2026-01-07T14:50:00+00:00",
+            }
+            clock.advance(hours=1, minutes=20)
+            await engine.wake("reader")
+            await engine.idle()
+            assert not adapter.prompts[-1].startswith("刚醒")
+        finally:
+            await engine.close()
+
+
+@pytest.mark.parametrize(
+    ("window", "before", "expected"),
+    [
+        ("02:10-04:00", (2026, 3, 8, 1, 59), "2026-03-08T03:00:00-04:00"),
+        ("01:10-03:00", (2026, 11, 1, 1, 29), "2026-11-01T01:30:00-04:00"),
+        ("23:45-04:00", (2026, 2, 1, 23, 59), "2026-02-02T00:05:00-05:00"),
+    ],
+)
+async def test_jittered_wake_uses_real_time_across_clock_boundaries(
+    tmp_path, monkeypatch, window, before, expected
+):
+    zone = ZoneInfo("America/New_York")
+    now = datetime(*before, tzinfo=zone)
+    monkeypatch.setattr(schedule_jitter, "randbelow", lambda size: size - 1)
+    schedule = schedule_jitter.JitteredSchedule([window], None, 0, 20, zone)
+    with closing(Store(tmp_path)) as store:
+        await schedule.prepare(store, "reader", now.date())
+        assert not schedule.online(now)
+        wake = schedule.next_online(now)
+        assert wake.isoformat() == expected
+        assert schedule.online(wake)

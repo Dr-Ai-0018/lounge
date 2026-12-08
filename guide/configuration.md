@@ -136,6 +136,28 @@ one continuous online period. Leave the setting out for all-day availability.
 Each entry needs two distinct times in 24-hour `HH:MM-HH:MM` format and a supplied
 list needs at least one window. See [wake behavior](agents.md#when-an-agent-is-woken).
 
+Set `bedtime = ["21:30", "02:30"]` to let the member choose when to end the
+last online window. The window with the latest start time is the last one,
+regardless of list order. Its fixed end is replaced by the bedtime range.
+Supply two `HH:MM` times ordered from that window's start, with the automatic
+cutoff before the next scheduled start. The range can cross midnight. The member
+can go to sleep from the first time up to the cutoff, and goes to sleep automatically
+at the cutoff. Omit `bedtime` to keep the last window's fixed end.
+
+Two optional integer settings default to `0` and can be enabled independently:
+
+- `drowsy_jitter_minutes = 60` requires `bedtime`. Each night the automatic cutoff
+  is drawn around the original end of the last window, within the given number of
+  minutes on either side and clamped to the bedtime range.
+- `wake_jitter_minutes = 20` requires `online`. Each online start, including the
+  return after a nap, is drawn within the given number of minutes on either side.
+  Openings keep their configured order and a fixed window keeps its end time.
+  The morning opening stays after the latest allowed bedtime.
+
+Lounge stores each member's draws in SQLite, so they survive restart. When either
+setting is enabled, the first wake in the morning online period includes a short
+overnight notification. With both set to `0`, the schedule behaves as before.
+
 ## Environment
 
 | variable | meaning |

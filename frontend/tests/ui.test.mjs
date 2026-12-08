@@ -25,6 +25,7 @@ function load(name, imports = {}) {
 }
 
 const presentation = load('presentation')
+const protocol = load('protocol')
 const markdown = load('markdown', { 'markdown-it': require('markdown-it'), './presentation': presentation })
 const timeline = load('timeline')
 
@@ -32,6 +33,20 @@ const members = [
   { id: 'alex', display_name: 'Alex', kind: 'human' },
   { id: 'willow', display_name: 'Willow', kind: 'agent' },
 ]
+
+test('schedule events display sleep separately from a scheduled break', () => {
+  const state = { activity: {}, typing: [], schedule: {} }
+  const rest = { online: false, next_online_at: '2026-01-07T08:30:00+08:00' }
+  const parseSchedule = (entry) => protocol.parseServerEvent(JSON.stringify({
+    type: 'schedule.updated',
+    schedule: { willow: entry },
+  }))
+  state.schedule = parseSchedule(rest).schedule
+  assert.equal(presentation.presence(state, members[1]).label, '休息中 · 8:30 回来')
+  state.schedule = parseSchedule({ ...rest, asleep_at: '2026-01-06T22:15:00+08:00' }).schedule
+  assert.equal(presentation.presence(state, members[1]).label, '睡了 · 8:30 醒')
+  assert.equal(parseSchedule({ ...rest, asleep_at: true }), null)
+})
 
 test('markdown never renders raw html, scripts or javascript: links', () => {
   const html = markdown.renderMarkdown([
