@@ -4,7 +4,8 @@ import stat
 
 import pytest
 
-from lounge.store import Store
+from lounge.config import RunLogConfig
+from lounge.store import RUN_LOG_SCHEMA, SCHEMA, Store
 
 
 @pytest.fixture
@@ -208,6 +209,43 @@ def test_legacy_database_upgrade_preserves_history_and_turns(tmp_path, has_count
         assert run(s.get_cursor("a")) == 1
     finally:
         s.close()
+
+
+def test_keepalive_migration_preserves_existing_traces_and_run_ids(tmp_path):
+    db = sqlite3.connect(tmp_path / "lounge.db")
+    try:
+        db.executescript(SCHEMA.replace(", 'keepalive'", "") + RUN_LOG_SCHEMA)
+        db.execute(
+            "INSERT INTO wake_runs (agent_id, trigger, day, started_at, status)"
+            " VALUES ('a', 'human', '2026-12-05', '2026-12-05', 'ok')"
+        )
+        db.execute("INSERT INTO wake_run_traces VALUES (1, '{\"steps\":[]}')")
+        db.execute("UPDATE sqlite_sequence SET seq = 12 WHERE name = 'wake_runs'")
+        db.commit()
+    finally:
+        db.close()
+
+    async def go(store):
+        assert (await store.run_trace(1))["steps"] == []
+        run_id = await store.start_run("a", "keepalive", "2026-12-05")
+        assert run_id == 13
+        await store.finish_run(run_id, "ok", cost_usd=0.01, counts_as_turn=False)
+        assert await store._run(lambda db: db.execute("PRAGMA foreign_key_check").fetchall()) == []
+        await store._run(lambda db: db.execute("DELETE FROM wake_runs WHERE id = 1"))
+        assert (
+            await store._run(
+                lambda db: db.execute(
+                    "SELECT run_id FROM wake_run_traces WHERE run_id = 1"
+                ).fetchone()
+            )
+            is None
+        )
+
+    store = Store(tmp_path, RunLogConfig(retention_runs=20))
+    try:
+        run(go(store))
+    finally:
+        store.close()
 
 
 def test_stats_count_finished_runs_known_costs_and_only_charged_turns(store):

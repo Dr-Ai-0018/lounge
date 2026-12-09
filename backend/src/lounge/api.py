@@ -259,7 +259,7 @@ def create_app(config: LoungeConfig) -> FastAPI:
                 except AdapterError as exc:
                     send_error(client, "rejected", str(exc))
             else:
-                runs = await store.recent_runs(member_id, 10)
+                runs = await store.recent_runs(member_id, 10, include_keepalive=False)
                 client.push({"type": "runs", "member_id": member_id, "runs": runs})
         elif kind == "history.before":
             before = event.get("before_id")

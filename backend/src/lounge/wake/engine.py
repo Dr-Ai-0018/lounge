@@ -28,11 +28,13 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from ..adapters import Adapter, AdapterError, CliEvent, Delta, Final, SessionAdapter, build_adapter
+from ..adapters.claude_cli import ClaudeCliAdapter
 from ..chat import ChatError, ChatService
 from ..config import SKIM_RECENT_MESSAGES, LoungeConfig, MemberConfig
 from ..hub import Hub
 from ..store import Message, Store, UnreadBatch
 from .bubbles import split_bubbles
+from .keepalive import refresh_cache
 from .memory import MemoryError_, read_persona_file
 from .prompt import (
     SEND_MARKER,
@@ -91,6 +93,7 @@ class _ActiveRun:
     cost_usd: float | None = None
     new_session: bool = False
     session_id: str | None = None
+    bedtime_rotation: bool = False
     day: str | None = None
     idle_minutes: int | None = None
     visible_message_ids: set[int] = field(default_factory=set)
@@ -137,6 +140,9 @@ class WakeEngine:
         self._active: dict[str, _ActiveRun] = {}
         self._memory = SessionMemory(config, store)
         self._session_locks = {agent.id: asyncio.Lock() for agent in config.agents}
+        self._keepalives: dict[str, asyncio.Task[None]] = {}
+        self._refreshing: set[str] = set()
+        self._bedtime_tasks: dict[str, tuple[date, asyncio.Task[None]]] = {}
         self._consolidations: set[asyncio.Task[str]] = set()
         self._schedule_lock = asyncio.Lock()
         self._closing = False
@@ -280,10 +286,19 @@ class WakeEngine:
                 self._drop_pending(agent_id)
             for run in self._active.values():
                 run.interrupt("lounge shut down")
+            keepalives = list(self._keepalives.items())
+            for agent_id, task in keepalives:
+                if agent_id not in self._refreshing:
+                    task.cancel()
         await self.idle()
         if self._schedule_task is not None:
             self._schedule_task.cancel()
             await asyncio.gather(self._schedule_task, return_exceptions=True)
+        await asyncio.gather(
+            *(task for _, task in keepalives),
+            *(task for _, task in self._bedtime_tasks.values()),
+            return_exceptions=True,
+        )
         await asyncio.gather(*self._consolidations, return_exceptions=True)
 
     async def consolidate(self, agent: MemberConfig, day: date) -> str:
@@ -310,6 +325,28 @@ class WakeEngine:
             adapter = self.adapters[agent.id]
             assert isinstance(adapter, SessionAdapter)
             return await self._memory.consolidate(agent, day, adapter)
+
+    def _queue_bedtime(self, agent: MemberConfig, asleep_at: datetime) -> None:
+        if self._closing or agent.rhythm.session != "idle" or not agent.rhythm.consolidate:
+            return
+        day = asleep_at.date()
+        previous = self._bedtime_tasks.get(agent.id)
+        if previous is not None and (previous[0] == day or not previous[1].done()):
+            return
+        task = asyncio.create_task(
+            self._consolidate_bedtime(agent, day), name=f"bedtime:{agent.id}"
+        )
+        self._bedtime_tasks[agent.id] = (day, task)
+
+    async def _consolidate_bedtime(self, agent: MemberConfig, day: date) -> None:
+        async with self._session_locks[agent.id]:
+            try:
+                if await self.store.claim_idle_bedtime(agent.id, day.isoformat()):
+                    adapter = self.adapters[agent.id]
+                    assert isinstance(adapter, SessionAdapter)
+                    await self._memory.consolidate(agent, day, adapter)
+            except Exception:  # noqa: BLE001 - an unsuccessful memory update never prevents sleep
+                log.exception("bedtime consolidation for %s failed", agent.id)
 
     # -- scheduling -----------------------------------------------------------
 
@@ -382,11 +419,57 @@ class WakeEngine:
                     now = self._now()
                     await self._prepare_schedules(now)
                     self._publish_schedule(now)
+                    for agent in self.config.agents:
+                        if (asleep_at := self._asleep_at(agent.id, now)) is not None:
+                            self._queue_bedtime(agent, asleep_at)
                     await self._release_deferred(now)
                 except Exception:  # noqa: BLE001 - try again on the next clock tick
                     log.exception("could not check scheduled wake-ups")
             now = self._now()
             await sleep(60 - now.second - now.microsecond / 1_000_000)
+
+    def _schedule_keepalive(self, agent: MemberConfig) -> None:
+        adapter = self.adapters[agent.id]
+        minutes = agent.rhythm.keepalive_minutes
+        if not self._closing and minutes is not None and isinstance(adapter, ClaudeCliAdapter):
+            self._keepalives[agent.id] = asyncio.create_task(
+                self._keepalive(agent, adapter, minutes), name=f"keepalive:{agent.id}"
+            )
+
+    async def _keepalive(
+        self, agent: MemberConfig, adapter: ClaudeCliAdapter, minutes: int
+    ) -> None:
+        try:
+            for _ in range(agent.rhythm.keepalive_max):
+                await sleep(minutes * 60)
+                async with self._session_locks[agent.id]:
+                    async with self._schedule_lock:
+                        now = self._now()
+                        await self._prepare_schedules(now)
+                        if self._closing or not self._online(agent.id, self._now()):
+                            return
+                    session = await self.store.agent_session(agent.id)
+                    session_id = session[0] if session else adapter.config.session_id
+                    if session_id is None or self._closing:
+                        return
+                    self._refreshing.add(agent.id)
+                    try:
+                        await refresh_cache(
+                            self.store, adapter, agent.id, session_id, self._today()
+                        )
+                    finally:
+                        self._refreshing.discard(agent.id)
+                    if self._closing:
+                        return
+                    stats = await self.store.agent_stats(agent.id, self._today())
+                    self.hub.broadcast(
+                        {"type": "agent.stats", "member_id": agent.id, "stats": stats}
+                    )
+        except Exception:  # noqa: BLE001 - timer failures must not disrupt ordinary wakes
+            log.exception("keepalive timer for %s failed", agent.id)
+        finally:
+            if self._keepalives.get(agent.id) is asyncio.current_task():
+                del self._keepalives[agent.id]
 
     def _targets(self, message: Message, exclude: str | None) -> list[str]:
         agents = [a.id for a in self.config.agents if a.id != exclude]
@@ -525,6 +608,8 @@ class WakeEngine:
                     await self._defer(agent.id, queued)
                 return
             run_id = await self.store.start_run(agent.id, trigger, day)
+            if keepalive := self._keepalives.pop(agent.id, None):
+                keepalive.cancel()
             if deferred and deferred_key:
                 await self.store.set_state(deferred_key, "")
             self._active[agent.id] = _ActiveRun(
@@ -535,7 +620,10 @@ class WakeEngine:
                 day=day,
             )
 
-        await self._run(agent, run_id, trigger, batch, turns_left)
+        try:
+            await self._run(agent, run_id, trigger, batch, turns_left)
+        finally:
+            self._schedule_keepalive(agent)
 
     async def _first_morning(self, agent_id: str, now: datetime) -> Morning | None:
         if schedule := self._jittered.get(agent_id):
@@ -689,7 +777,13 @@ class WakeEngine:
             run.new_session |= dated != (previous, run.day)
         elif agent.rhythm.session == "idle":
             assert agent.rhythm.idle_rotate_minutes is not None
-            last = await self.store.last_successful_wake(agent.id)
+            run.bedtime_rotation = (
+                await self.store.get_state(f"idle-bedtime-rotate:{agent.id}") is not None
+            )
+            run.new_session |= run.bedtime_rotation
+            last = await self.store.last_successful_wake(
+                agent.id, include_keepalive=agent.rhythm.keepalive_minutes is not None
+            )
             if last is not None:
                 elapsed = (self._now().astimezone(UTC) - last).total_seconds()
                 run.idle_minutes = max(0, int(elapsed // 60))
@@ -741,6 +835,7 @@ class WakeEngine:
             fallback=previous,
             day=run.day if agent.rhythm.session == "daily" else None,
             memory_through=memory_through,
+            clear_bedtime_rotation=run.bedtime_rotation,
         )
         run.session_id = session_id
         return final
@@ -805,12 +900,13 @@ class WakeEngine:
             step.event({"type": "reaction", "message_id": target, "emoji": emoji})
         run.check_interruption()
         if SLEEP_MARKER in text:
-            await self._choose_bedtime(agent.id, run, step)
+            await self._choose_bedtime(agent, run, step)
         if bubbles:
             await self._post_bubbles(agent.id, run_id, run, bubbles, ended, step, reply_to=reply_to)
         return bool(bubbles) or not reactions
 
-    async def _choose_bedtime(self, agent_id: str, run: _ActiveRun, step: TraceStep) -> None:
+    async def _choose_bedtime(self, agent: MemberConfig, run: _ActiveRun, step: TraceStep) -> None:
+        agent_id = agent.id
         async with self._schedule_lock:
             run.check_interruption()
             now = self._now()
@@ -820,6 +916,7 @@ class WakeEngine:
                 await self.store.set_state(f"asleep:{agent_id}", stamp)
                 self._chosen_bedtimes[agent_id] = now
                 step.event({"type": "sleep", "asleep_at": stamp})
+                self._queue_bedtime(agent, now)
                 self._publish_schedule(self._now())
             else:
                 step.event({"type": "sleep", "asleep_at": None})

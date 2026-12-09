@@ -106,6 +106,34 @@ def test_claude_allow_tools_drops_restrictions():
     assert "--tools" not in argv and "--strict-mcp-config" not in argv
 
 
+@pytest.mark.parametrize("reported_id", ["fork-id", "source"])
+async def test_claude_keepalive_forks_without_persistence(tmp_path, monkeypatch, reported_id):
+    log = tmp_path / "argv.json"
+    monkeypatch.setenv("ARGV_LOG", str(log))
+    cfg = ClaudeCliAdapter(
+        type="claude_cli",
+        cwd=tmp_path,
+        extra_args=["--model", "sonnet"],
+        executable=fake_exe(tmp_path, CLAUDE_OK.replace('"sess-1"', repr(reported_id))),
+    )
+    adapter = build_adapter(cfg)
+    if reported_id == "source":
+        with pytest.raises(AdapterError, match="independent fork session"):
+            async for _ in adapter.run_keepalive("续缓存", "source"):
+                pass
+    else:
+        events = [event async for event in adapter.run_keepalive("续缓存", "source")]
+        assert events[-1] == Final(
+            "Hello", cost_usd=0.0123, cost_is_cumulative=True, session_id="fork-id"
+        )
+    invocation = json.loads(log.read_text())
+    assert invocation["argv"] == claude_argv(cfg, "source", new=False)[1:] + [
+        "--fork-session",
+        "--no-session-persistence",
+    ]
+    assert invocation["prompt"] == "续缓存"
+
+
 @pytest.mark.parametrize("confirm", [True, False])
 async def test_claude_preallocates_and_confirms_a_fresh_uuid(tmp_path, monkeypatch, confirm):
     log = tmp_path / "argv.json"

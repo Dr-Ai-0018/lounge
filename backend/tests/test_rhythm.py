@@ -7,7 +7,8 @@ import pytest
 from pydantic import ValidationError
 
 from lounge import store as store_module
-from lounge.adapters import AdapterError, Delta, Final
+from lounge.adapters import AdapterError, CliEvent, Delta, Final
+from lounge.adapters.claude_cli import ClaudeCliAdapter
 from lounge.chat import ChatService
 from lounge.config import LoungeConfig, RhythmConfig, RunLogConfig, ScheduleConfig
 from lounge.hub import Hub
@@ -69,6 +70,51 @@ class PassScript:
         yield Final(next(self.replies, "[[pass]]"))
 
 
+class CacheScript(ClaudeCliAdapter):
+    def __init__(self, config, *replies, fork_totals=()):
+        super().__init__(config.member("reader").adapter)
+        self.script = SessionScript(*replies)
+        self.fork_totals = iter(fork_totals)
+        self.forks = []
+
+    async def run_session(self, prompt, session_id):
+        async for event in self.script.run_session(prompt, session_id):
+            if isinstance(event, Final) and event.cost_is_cumulative:
+                yield CliEvent(
+                    {"type": "result"},
+                    cumulative_cost_usd=event.cost_usd,
+                    session_id=event.session_id,
+                )
+            yield event
+
+    async def run_keepalive(self, prompt, session_id):
+        self.forks.append((prompt, session_id))
+        total = next(self.fork_totals)
+        usage = {"cache_read_input_tokens": 100, "cache_write_input_tokens": 20}
+        yield CliEvent(
+            {"type": "result"}, usage=usage, cumulative_cost_usd=total, session_id="fork"
+        )
+        yield Final("private", cost_usd=total, cost_is_cumulative=True, session_id="fork")
+
+
+@pytest.fixture
+def timers(monkeypatch):
+    started = asyncio.Queue()
+
+    async def controlled_sleep(seconds):
+        tick = asyncio.Event()
+        started.put_nowait((seconds, tick))
+        await tick.wait()
+
+    async def take(seconds):
+        delay, tick = await asyncio.wait_for(started.get(), 2)
+        assert delay == seconds
+        return tick
+
+    monkeypatch.setattr(wake_module, "sleep", controlled_sleep)
+    return take
+
+
 def config_for(tmp_path, *, turns=20, **agent_config):
     return LoungeConfig.model_validate(
         {
@@ -110,6 +156,233 @@ def room(config, store, adapter):
 def test_idle_requires_positive_integer_threshold(threshold):
     with pytest.raises(ValidationError, match="idle_rotate_minutes"):
         RhythmConfig(session="idle", idle_rotate_minutes=threshold)
+
+
+@pytest.mark.parametrize("adapter", ["command", "codex_cli"])
+def test_keepalive_requires_claude(tmp_path, adapter):
+    adapter_config = (
+        {"type": adapter, "argv": ["true"]} if adapter == "command" else {"type": adapter}
+    )
+    with pytest.raises(ValidationError, match="keepalive_minutes needs the Claude CLI"):
+        config_for(tmp_path, adapter=adapter_config, rhythm={"keepalive_minutes": 55})
+    assert RhythmConfig().keepalive_minutes is None
+    assert RhythmConfig().keepalive_max == 3
+
+
+async def test_keepalive_reset_cap_accounting_and_idle_rotation(
+    tmp_path, clock, timers, monkeypatch
+):
+    clock.advance(hours=-3)
+    (tmp_path / "memory").mkdir()
+    config = config_for(
+        tmp_path,
+        adapter={"type": "claude_cli", "session_id": "original"},
+        rhythm={
+            "session": "idle",
+            "idle_rotate_minutes": 60,
+            "keepalive_minutes": 55,
+            "keepalive_max": 2,
+        },
+        memory={"dir": tmp_path / "memory"},
+    )
+    adapter = CacheScript(
+        config,
+        Final("[[pass]]", cost_usd=0.10, cost_is_cumulative=True, session_id="current"),
+        Final("[[pass]]", cost_usd=0.15, cost_is_cumulative=True, session_id="current"),
+        Final("[[pass]]", cost_usd=0.20, cost_is_cumulative=True, session_id="current"),
+        Final("[[pass]]", cost_usd=0.01, cost_is_cumulative=True, session_id="fresh"),
+        fork_totals=(0.151, 0.152),
+    )
+    with closing(Store(config.server.data_dir, RunLogConfig(retention_runs=20))) as store:
+        chat, engine = room(config, store, adapter)
+        events = []
+        monkeypatch.setattr(engine.hub, "broadcast", events.append)
+        try:
+            await chat.post("person", "@Reader 第一次")
+            await engine.idle()
+            obsolete = await timers(55 * 60)
+            old_task = engine._keepalives["reader"]
+
+            clock.advance(minutes=20)
+            last_human = await chat.post("person", "@Reader 第二次")
+            await engine.idle()
+            first = await timers(55 * 60)
+            obsolete.set()
+            assert old_task.cancelled()
+            assert not adapter.forks
+            events.clear()
+
+            clock.advance(minutes=55)
+            first.set()
+            second = await timers(55 * 60)
+            clock.advance(minutes=55)
+            task = engine._keepalives["reader"]
+            second.set()
+            await asyncio.wait_for(task, 2)
+            assert "reader" not in engine._keepalives
+            assert adapter.forks == [("（续缓存，不用回复）", "current")] * 2
+            assert {event["type"] for event in events} == {"agent.stats"}
+            assert len(await store.messages_after(0)) == 2
+            assert await store.get_cursor("reader") == last_human.id
+            assert await store.agent_session("reader") == ("current", "original")
+            day = str(clock.now.date())
+            assert await store.agent_turns_on(day) == 0
+            stats = await store.agent_stats("reader", day)
+            assert stats["runs_today"] == 2 and stats["cost_today_usd"] == pytest.approx(0.053)
+            assert stats["last_run"]["trigger"] == "human"
+            forks = [
+                run
+                for run in await store.recent_runs("reader", 10)
+                if run["trigger"] == "keepalive"
+            ]
+            assert [run["cost_usd"] for run in forks] == [0.002, 0.001]
+            trace = await store.run_trace(forks[0]["id"])
+            assert trace["steps"][0]["usage"] == {
+                "cache_read_input_tokens": 100,
+                "cache_write_input_tokens": 20,
+            }
+            assert trace["steps"][0]["reported_total_cost_usd"] == 0.152
+
+            clock.advance(minutes=60)
+            await chat.post("person", "@Reader 上次续命刚好 60 分钟")
+            await engine.idle()
+            await timers(55 * 60)
+            assert adapter.script.calls[-1][1] == "current"
+            latest = (await store.recent_runs("reader", 1))[0]
+            assert latest["cost_usd"] == 0.05
+
+            clock.advance(minutes=61)
+            await chat.post("person", "@Reader 超过 60 分钟")
+            await engine.idle()
+            assert adapter.script.calls[-1][1] is None
+            assert await store.agent_session("reader") == ("fresh", "current")
+        finally:
+            await engine.close()
+
+
+@pytest.mark.parametrize("rest", ["window", "nap", "chosen", "drowsy"])
+async def test_keepalive_stops_at_offline_deadline(tmp_path, clock, timers, monkeypatch, rest):
+    schedule = {"online": ["08:30-13:30", "14:30-22:30"]}
+    if rest == "nap":
+        clock.advance(hours=-9, minutes=-15)
+    if rest in ("chosen", "drowsy"):
+        schedule["bedtime"] = ["21:30", "02:30"]
+    if rest == "drowsy":
+        schedule["drowsy_jitter_minutes"] = 15
+        monkeypatch.setattr(schedule_jitter, "randbelow", lambda size: 0)
+    config = config_for(
+        tmp_path,
+        adapter={"type": "claude_cli", "session_id": "current"},
+        rhythm={"keepalive_minutes": 55},
+        schedule=schedule,
+    )
+    adapter = CacheScript(
+        config, Final("[[sleep]]" if rest == "chosen" else "[[pass]]", session_id="current")
+    )
+    with closing(Store(config.server.data_dir)) as store:
+        chat, engine = room(config, store, adapter)
+        try:
+            await chat.post("person", "@Reader 你好")
+            await engine.idle()
+            tick = await timers(55 * 60)
+            clock.advance(minutes=55)
+            task = engine._keepalives["reader"]
+            tick.set()
+            await asyncio.wait_for(task, 2)
+            assert not engine.schedule_view(clock.now)["reader"]["online"]
+            assert not adapter.forks
+            assert len(await store.recent_runs("reader", 10)) == 1
+        finally:
+            await engine.close()
+
+
+@pytest.mark.parametrize(
+    ("trigger", "outcome"),
+    [("marker", "ok"), ("marker", "no_chat"), ("drowsy", "ok"), ("drowsy", "error")],
+)
+async def test_idle_bedtime_consolidates_once_and_rotates(
+    tmp_path, clock, timers, monkeypatch, caplog, trigger, outcome
+):
+    monkeypatch.setattr(schedule_jitter, "randbelow", lambda size: 0)
+    memory = tmp_path / "memory"
+    memory.mkdir()
+    config = config_for(
+        tmp_path,
+        adapter={"type": "codex_cli", "session_id": "original"},
+        rhythm={"session": "idle", "idle_rotate_minutes": 1440, "consolidate": True},
+        memory={"dir": memory},
+        schedule={
+            "online": ["08:30-13:30", "14:30-00:30"],
+            "bedtime": ["21:30", "02:30"],
+            "drowsy_jitter_minutes": 90,
+        },
+    )
+    text = "晚安" if outcome != "no_chat" else ""
+    if trigger == "marker":
+        text += " [[sleep]]"
+    replies = [Final(text, session_id="evening")]
+    if outcome == "ok":
+        replies.append(Final('{"lore":"记住今晚。"}', session_id="evening"))
+    elif outcome == "error":
+        replies.append(AdapterError("bedtime CLI failed"))
+    replies.append(Final("{}\n早呀" if outcome == "error" else "早呀", session_id="morning"))
+    adapter = SessionScript(*replies)
+    with closing(Store(config.server.data_dir)) as store:
+        chat, engine = room(config, store, adapter)
+        await engine.load_room_state()
+        try:
+            tick = await timers(60)
+            human = await chat.post("person", "到晚上了 @Reader")
+            await engine.idle()
+            if trigger == "drowsy":
+                assert not engine._bedtime_tasks
+                clock.advance(hours=1)
+                tick.set()
+                await timers(60)
+            _, task = engine._bedtime_tasks["reader"]
+            await asyncio.wait_for(task, 2)
+            assert not engine.schedule_view(clock.now)["reader"]["online"]
+            assert await store.agent_session("reader") == ("evening", "original")
+            assert await store.get_cursor("reader") == human.id
+            assert len(adapter.calls) == (1 if outcome == "no_chat" else 2)
+            checkpoint = "idle-memory-through:reader"
+            if outcome == "ok":
+                goodnight = (await store.messages_after(human.id))[-1]
+                assert await store.get_state(checkpoint) == str(goodnight.id)
+                assert (memory / "lore.md").read_text(encoding="utf-8") == "记住今晚。\n"
+                prompt, resumed = adapter.calls[-1]
+                assert resumed == "evening" and "晚安" in prompt
+                assert "第一行交单行 JSON" not in prompt
+            else:
+                assert not (memory / "lore.md").exists()
+                assert await store.get_state(checkpoint) == str(human.id)
+            if outcome == "error":
+                assert "bedtime CLI failed" in caplog.text
+        finally:
+            await engine.close()
+
+        # Loading again during the same night must not make another paid attempt.
+        chat, engine = room(config, store, adapter)
+        calls = len(adapter.calls)
+        await engine.load_room_state()
+        try:
+            tick = await timers(60)
+            _, task = engine._bedtime_tasks["reader"]
+            await asyncio.wait_for(task, 2)
+            assert len(adapter.calls) == calls
+
+            clock.advance(hours=10, minutes=30)
+            tick.set()
+            await timers(60)
+            await chat.post("person", "早上好 @Reader")
+            await engine.idle()
+            prompt, resumed = adapter.calls[-1]
+            assert resumed is None and "早上好" in prompt
+            assert ("第一行交单行 JSON" in prompt) == (outcome == "error")
+            assert await store.agent_session("reader") == ("morning", "evening")
+            assert await store.get_state("idle-bedtime-rotate:reader") is None
+        finally:
+            await engine.close()
 
 
 @pytest.mark.parametrize("window", ["9:00-10:00", "22:30-24:00", "12:00-12:00", "09:60-12:00"])

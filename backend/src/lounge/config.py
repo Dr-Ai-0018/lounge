@@ -154,6 +154,8 @@ class MemoryConfig(_Strict):
 class RhythmConfig(_Strict):
     session: Literal["persistent", "daily", "idle"] = "persistent"
     idle_rotate_minutes: int | None = Field(None, gt=0, strict=True)
+    keepalive_minutes: int | None = Field(None, gt=0, strict=True)
+    keepalive_max: int = Field(3, gt=0, strict=True)
     consolidate: bool = False
 
     @model_validator(mode="after")
@@ -234,6 +236,10 @@ class MemberConfig(_Strict):
             raise ValueError("daily and idle sessions need a [members.memory] table")
         if self.rhythm.session == "idle" and isinstance(self.adapter, CommandAdapter):
             raise ValueError("idle sessions need a session adapter")
+        if self.rhythm.keepalive_minutes is not None and not isinstance(
+            self.adapter, ClaudeCliAdapter
+        ):
+            raise ValueError("keepalive_minutes needs the Claude CLI adapter")
         if self.rhythm.consolidate and (
             self.rhythm.session == "persistent" or isinstance(self.adapter, CommandAdapter)
         ):
