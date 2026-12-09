@@ -1,6 +1,6 @@
 import asyncio
 from contextlib import closing
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
@@ -197,7 +197,9 @@ def test_daily_wake_and_bedtime_across_midnight(tmp_path, monkeypatch):
         engine = WakeEngine(
             config, store, hub, ChatService(config, store, hub), {"willow": Stateful()}
         )
-        monkeypatch.setattr(engine, "_today", lambda: day.isoformat())
+        monkeypatch.setattr(
+            engine, "_now", lambda: datetime.fromisoformat(timestamp).astimezone(engine._tz)
+        )
         monkeypatch.setattr(store_module, "utcnow", lambda: timestamp)
         (agent,) = config.agents
         await store.set_agent_session(agent.id, "initial", fallback=None)

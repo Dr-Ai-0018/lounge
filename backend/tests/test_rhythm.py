@@ -424,9 +424,9 @@ async def test_idle_bedtime_consolidates_once_and_rotates(
             assert len(adapter.calls) == calls
 
             clock.advance(hours=10, minutes=30)
+            await chat.post("person", "早上好 @Reader")
             tick.set()
             await timers(60)
-            await chat.post("person", "早上好 @Reader")
             await engine.idle()
             prompt, resumed = adapter.calls[-1]
             assert resumed is None and "早上好" in prompt
@@ -713,6 +713,9 @@ async def test_rested_mentions_survive_restart_and_quiet_then_wake_once(tmp_path
 
 async def test_rested_agent_chatter_obeys_budget_and_closed_round(tmp_path, clock):
     config = config_for(tmp_path, turns=0, schedule={"online": ["23:00-01:00"]})
+    config = config.model_copy(
+        update={"limits": config.limits.model_copy(update={"self_wakes_per_day": 0})}
+    )
     adapter = PassScript()
     with closing(Store(config.server.data_dir)) as store:
         chat, engine = room(config, store, adapter)

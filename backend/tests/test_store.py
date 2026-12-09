@@ -211,12 +211,15 @@ def test_legacy_database_upgrade_preserves_history_and_turns(tmp_path, has_count
         s.close()
 
 
-def test_keepalive_migration_preserves_existing_traces_and_run_ids(tmp_path):
+@pytest.mark.parametrize("has_keepalive", [False, True])
+def test_wake_trigger_migration_preserves_existing_traces_and_run_ids(tmp_path, has_keepalive):
     db = sqlite3.connect(tmp_path / "lounge.db")
     try:
-        old_schema = SCHEMA.replace(", 'keepalive'", "").replace(
-            ",\n    during_rest INTEGER NOT NULL DEFAULT 0", ""
-        )
+        old_schema = SCHEMA.replace(", 'self'", "")
+        if not has_keepalive:
+            old_schema = old_schema.replace(", 'keepalive'", "").replace(
+                ",\n    during_rest INTEGER NOT NULL DEFAULT 0", ""
+            )
         db.executescript(old_schema + RUN_LOG_SCHEMA)
         db.execute(
             "INSERT INTO wake_runs (agent_id, trigger, day, started_at, status)"
@@ -233,6 +236,10 @@ def test_keepalive_migration_preserves_existing_traces_and_run_ids(tmp_path):
         run_id = await store.start_run("a", "keepalive", "2026-12-05")
         assert run_id == 13
         await store.finish_run(run_id, "ok", cost_usd=0.01, counts_as_turn=False)
+        self_run = await store.start_run("a", "self", "2026-12-05")
+        await store.finish_run(self_run, "pass")
+        (last, first) = await store.recent_runs("a", 10, include_keepalive=False)
+        assert (last["id"], last["trigger"], first["id"]) == (14, "self", 1)
         assert await store._run(lambda db: db.execute("PRAGMA foreign_key_check").fetchall()) == []
         await store._run(lambda db: db.execute("DELETE FROM wake_runs WHERE id = 1"))
         assert (

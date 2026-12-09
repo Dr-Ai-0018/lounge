@@ -22,6 +22,13 @@ def _boundary(day: date, minute: int, zone: tzinfo) -> datetime:
 
 
 @dataclass(frozen=True)
+class Morning:
+    day: date
+    slept_at: datetime
+    woke_at: datetime
+
+
+@dataclass(frozen=True)
 class Bedtime:
     start: int
     earliest: int
@@ -121,3 +128,47 @@ class DailySchedule:
             if not self.online(local):
                 return local
         return None
+
+    def morning(self, now: datetime, chosen_at: datetime | None) -> Morning | None:
+        zone = now.tzinfo
+        assert zone is not None
+        day = now.date()
+        previous = day - timedelta(days=1)
+        periods = sorted(
+            (
+                _boundary(day, _minute(start), zone),
+                _boundary(day, _minute(end) + (MINUTES_PER_DAY if end < start else 0), zone),
+            )
+            for start, end in self._all_windows
+        )
+        wake = periods[0][0]
+        stamp = now.astimezone(UTC)
+        if stamp < wake:
+            return None
+        end = wake
+        for start, until in periods:
+            if start > end:
+                break
+            end = max(end, until)
+        if self.bedtime is not None:
+            start = _boundary(day, self.bedtime.start, zone)
+            earliest = _boundary(day, self.bedtime.earliest, zone)
+            if stamp >= earliest:
+                return None
+            if start <= end:
+                end = max(end, earliest)
+        if stamp >= end:
+            return None
+        before_wake = (wake - timedelta(microseconds=1)).astimezone(zone)
+        slept = self.asleep_at(before_wake, chosen_at)
+        if slept is None:
+            slept = min(
+                wake,
+                max(
+                    _boundary(
+                        previous, _minute(end) + (MINUTES_PER_DAY if end < start else 0), zone
+                    )
+                    for start, end in self._all_windows
+                ),
+            )
+        return Morning(day, slept.astimezone(UTC), wake)

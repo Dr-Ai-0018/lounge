@@ -78,6 +78,8 @@ _WakeDelaySeconds = Annotated[float, Field(ge=0, allow_inf_nan=False, strict=Tru
 
 class LimitsConfig(_Strict):
     agent_turns_per_day: int = Field(20, ge=0)
+    self_wakes_per_day: int = Field(6, ge=0, strict=True)
+    later_wakes_per_agent_per_day: int = Field(3, ge=0, strict=True)
     timezone: str = "UTC"
     history_page_size: int = Field(50, ge=1, le=500)
     unread_message_limit: int = Field(100, ge=SKIM_RECENT_MESSAGES, le=2**63 - 1, strict=True)

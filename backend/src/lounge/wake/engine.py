@@ -5,7 +5,8 @@ Rules (see guide/agents.md for the user-facing version):
 - A human message opens a round and wakes every agent, or only the agents it @mentions.
 - A complete agent reply wakes the other agents (or the ones it @mentions) while the round
   is open, counted against the daily agent-to-agent turn limit. Nobody wakes themselves.
-- Automatic wake-ups wait independently before collecting messages and running.
+- Message-triggered wake-ups wait independently before collecting messages and running.
+- Scheduled mornings and private reminders can wake an agent, even with no unread messages.
 - A reply ending with [[end]] closes the round: queued agent-triggered wake-ups are dropped;
   wake-ups for a human message still run. Replies still in flight are posted but wake
   nobody while it is closed.
@@ -35,6 +36,7 @@ from ..hub import Hub
 from ..members import Members
 from ..store import Message, Store, UnreadBatch
 from .bubbles import split_bubbles
+from .initiative import Initiative, parse_later
 from .keepalive import refresh_cache
 from .memory import MemoryError_, read_persona_file
 from .prompt import (
@@ -51,8 +53,8 @@ from .prompt import (
     parse_status,
 )
 from .rhythm import MemorySnapshot, SessionMemory
-from .schedule import DailySchedule
-from .schedule_jitter import JitteredSchedule, Morning
+from .schedule import DailySchedule, Morning
+from .schedule_jitter import JitteredSchedule
 from .trace import RunTrace, TraceStep
 
 log = logging.getLogger(__name__)
@@ -61,6 +63,7 @@ ROUND_KEY = "round_open"
 QUIET_KEY = "quiet"
 HUMAN = "human"
 AGENT = "agent"
+SELF = "self"
 MANUAL = "manual"
 
 
@@ -86,7 +89,8 @@ class _PendingWake:
 class _ActiveRun:
     quiet: bool
     woke_at: datetime
-    morning_day: date | None = None
+    initiative: Initiative = field(default_factory=Initiative)
+    opens_round: bool = False
     rest_notice: str | None = None
     trace: RunTrace = field(default_factory=RunTrace)
     sending: bool = False
@@ -144,7 +148,7 @@ class WakeEngine:
         self._pending: dict[str, _PendingWake] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._active: dict[str, _ActiveRun] = {}
-        self._memory = SessionMemory(config, store)
+        self._memory = SessionMemory(config, store, self._now)
         self._session_locks = {agent.id: asyncio.Lock() for agent in config.agents}
         self._keepalives: dict[str, asyncio.Task[None]] = {}
         self._keepalive_rng = keepalive_rng if keepalive_rng is not None else Random()
@@ -185,7 +189,7 @@ class WakeEngine:
         for agent_id, schedule in self._schedules.items():
             if schedule.bedtime and (stamp := await self.store.get_state(f"asleep:{agent_id}")):
                 self._chosen_bedtimes[agent_id] = datetime.fromisoformat(stamp)
-        if self._schedules:
+        if self.config.agents:
             now = self._now()
             await self._prepare_schedules(now)
             self._published_schedule = self.schedule_view(now)
@@ -263,6 +267,8 @@ class WakeEngine:
                 return
             if message.meta.get("end"):
                 await self.store.set_state(ROUND_KEY, "0")
+                for active in self._active.values():
+                    active.opens_round = False
                 # A human spoke to everyone; one agent saying goodnight must not take the
                 # others' chance to answer. Only agent-to-agent chatter is cut off.
                 for agent_id, pending in list(self._pending.items()):
@@ -272,6 +278,8 @@ class WakeEngine:
                     if await self.store.get_state(f"deferred:{agent_id}") == AGENT:
                         await self.store.set_state(f"deferred:{agent_id}", "")
                 return
+            if run is not None and run.opens_round:
+                await self.store.set_state(ROUND_KEY, "1")
             if await self.round_open():
                 for agent_id in self._targets(message, exclude=author.id):
                     await self._offer(agent_id, AGENT)
@@ -408,32 +416,47 @@ class WakeEngine:
         if self._quiet or self._closing:
             return
         await self._prepare_schedules(now)
-        for agent_id in self._schedules:
-            if not self._online(agent_id, now):
+        for agent_id in self.adapters:
+            if not self._online(agent_id, now) or agent_id in self._pending:
                 continue
-            trigger = await self.store.get_state(f"deferred:{agent_id}")
+            trigger = (
+                await self.store.get_state(f"deferred:{agent_id}")
+                if agent_id in self._schedules
+                else None
+            )
             if trigger == HUMAN:
                 self._schedule(agent_id, HUMAN)
-            elif trigger == AGENT and await self.round_open():
+                continue
+            if trigger == AGENT and await self.round_open():
                 used = await self.store.agent_turns_on(now.date().isoformat())
                 if used < self.config.limits.agent_turns_per_day:
                     self._schedule(agent_id, AGENT)
+                    continue
+            initiative = await self._initiative(agent_id, now)
+            if await self._can_start_self(agent_id, now, initiative):
+                self._schedule(agent_id, SELF)
 
     async def _watch_schedules(self) -> None:
         while not self._closing:
             async with self._schedule_lock:
+                now = self._now()
+                next_reminder = None
                 try:
-                    now = self._now()
                     await self._prepare_schedules(now)
                     self._publish_schedule(now)
                     for agent in self.config.agents:
                         if (asleep_at := self._asleep_at(agent.id, now)) is not None:
                             self._queue_bedtime(agent, asleep_at)
                     await self._release_deferred(now)
+                    if not self._quiet:
+                        next_reminder = await self.store.next_reminder_at(now)
                 except Exception:  # noqa: BLE001 - try again on the next clock tick
                     log.exception("could not check scheduled wake-ups")
-            now = self._now()
-            await sleep(60 - now.second - now.microsecond / 1_000_000)
+            stamp = now.astimezone(UTC)
+            next_tick = stamp.replace(second=0, microsecond=0) + timedelta(minutes=1)
+            if next_reminder is not None:
+                next_tick = min(next_tick, next_reminder)
+            await sleep(max(0, (next_tick - self._now().astimezone(UTC)).total_seconds()))
 
     def _schedule_keepalive(self, agent: MemberConfig) -> None:
         adapter = self.adapters[agent.id]
@@ -503,8 +526,10 @@ class WakeEngine:
             pending.new_session |= new_session
             if pending.delay is not None:
                 pending.delay.cancel()
-        elif pending.trigger == AGENT:
-            # Give human triggers priority over budget-limited agent triggers.
+        elif trigger == HUMAN or (pending.trigger == SELF and trigger == AGENT):
+            # A regular wake can carry the notices without spending initiative budget.
+            if pending.trigger == MANUAL:
+                return
             pending.trigger = trigger
         if agent_id not in self._tasks:
             self._tasks[agent_id] = asyncio.create_task(
@@ -571,7 +596,7 @@ class WakeEngine:
 
     async def _wake(self, agent: MemberConfig, pending: _PendingWake) -> None:
         minimum, maximum = self.config.limits.wake_delay_seconds
-        if pending.trigger != MANUAL and maximum > 0:
+        if pending.trigger in (HUMAN, AGENT) and maximum > 0:
             pending.delay = asyncio.create_task(sleep(uniform(minimum, maximum)))
             # Stopping the timer must leave the drain alive for a manual or later wake.
             await asyncio.gather(pending.delay, return_exceptions=True)
@@ -593,49 +618,59 @@ class WakeEngine:
             now = self._now()
             online = self._online(agent.id, now)
             if not online and queued != MANUAL:
-                await self._defer(agent.id, queued)
+                if queued != SELF:
+                    await self._defer(agent.id, queued)
                 return
             deferred_key = f"deferred:{agent.id}" if agent.id in self._schedules else None
             deferred = await self.store.get_state(deferred_key) if deferred_key else None
-            if queued == AGENT and deferred == HUMAN:
+            if queued in (AGENT, SELF) and deferred == HUMAN:
                 queued = HUMAN
             revisit = queued == MANUAL and agent.rhythm.session != "daily"
-            morning = await self._first_morning(agent.id, now) if online else None
-            batch = await self._batch(agent, manual=revisit, morning=morning)
-            if not batch.messages and queued != MANUAL:
-                if deferred and deferred_key:
-                    await self.store.set_state(deferred_key, "")
-                return
-            day = self._today()
-            trigger = HUMAN if queued == MANUAL else queued
-            if trigger == AGENT:
-                if not await self.round_open():
-                    return
-                used = await self.store.agent_turns_on(day)
-                cap = self.config.limits.agent_turns_per_day
-                if used >= cap:
-                    log.info("daily agent turn limit (%d) reached; not waking %s", cap, agent.id)
-                    return
-                turns_left = cap - used - 1
-            elif deferred == HUMAN:
-                await self.store.set_state(ROUND_KEY, "1")
+            initiative = (
+                await self._initiative(agent.id, now)
+                if online and not self._quiet
+                else Initiative()
+            )
+            batch = await self._batch(agent, manual=revisit, morning=initiative.morning)
             woke_at = self._now()
             during_rest = not self._online(agent.id, woke_at)
             rest_notice = None
             if queued == MANUAL:
                 if during_rest:
-                    morning = None
+                    initiative = Initiative()
                     resting = "睡觉" if self._asleep_at(agent.id, woke_at) is not None else "休息"
                     rest_notice = f"我正在{resting}，被{self.config.human.display_name}叫醒了。"
-                elif not online:
-                    morning = await self._first_morning(agent.id, woke_at)
-                    if morning is not None:
-                        batch = await self._batch(agent, manual=revisit, morning=morning)
-            elif agent.id in self._jittered and during_rest:
-                await self._defer(agent.id, queued)
+                elif not online and not self._quiet:
+                    initiative = await self._initiative(agent.id, woke_at)
+                    if initiative.morning is not None:
+                        batch = await self._batch(agent, manual=revisit, morning=initiative.morning)
+            elif during_rest:
+                if queued != SELF:
+                    await self._defer(agent.id, queued)
                 return
+
+            day = woke_at.date().isoformat()
+            trigger = HUMAN if queued == MANUAL else queued
+            if queued != MANUAL and not batch.messages:
+                if deferred and deferred_key and queued != SELF:
+                    await self.store.set_state(deferred_key, "")
+                trigger = SELF
+            elif trigger == AGENT:
+                used = await self.store.agent_turns_on(day)
+                cap = self.config.limits.agent_turns_per_day
+                if used >= cap:
+                    log.info("daily agent turn limit (%d) reached; not waking %s", cap, agent.id)
+                    trigger = SELF
+                elif await self.round_open():
+                    turns_left = cap - used - 1
+                else:
+                    trigger = SELF
+            if trigger == SELF and not await self._can_start_self(agent.id, woke_at, initiative):
+                return
+            if trigger == HUMAN and deferred == HUMAN:
+                await self.store.set_state(ROUND_KEY, "1")
             run_id = await self.store.start_run(
-                agent.id, trigger, day, during_rest=rest_notice is not None
+                agent.id, trigger, day, during_rest=rest_notice is not None, initiative=initiative
             )
             if keepalive := self._keepalives.pop(agent.id, None):
                 keepalive.cancel()
@@ -644,7 +679,8 @@ class WakeEngine:
             self._active[agent.id] = _ActiveRun(
                 quiet=self._quiet,
                 woke_at=woke_at,
-                morning_day=morning.day if morning else None,
+                initiative=initiative,
+                opens_round=trigger == SELF,
                 rest_notice=rest_notice,
                 new_session=pending.new_session,
                 day=day,
@@ -656,12 +692,21 @@ class WakeEngine:
             if rest_notice is None:
                 self._schedule_keepalive(agent)
 
-    async def _first_morning(self, agent_id: str, now: datetime) -> Morning | None:
-        if schedule := self._jittered.get(agent_id):
-            morning = schedule.morning(now, self._chosen_bedtimes.get(agent_id))
-            if morning and await self.store.get_state(f"morning:{agent_id}") != str(morning.day):
-                return morning
-        return None
+    async def _initiative(self, agent_id: str, now: datetime) -> Initiative:
+        schedule = self._schedules.get(agent_id)
+        morning = schedule.morning(now, self._chosen_bedtimes.get(agent_id)) if schedule else None
+        if morning and await self.store.get_state(f"morning:{agent_id}") == str(morning.day):
+            morning = None
+        return Initiative(morning, await self.store.due_reminders(agent_id, now, morning))
+
+    async def _can_start_self(self, agent_id: str, now: datetime, plan: Initiative) -> bool:
+        limits = self.config.limits
+        return bool(plan.morning or plan.reminders) and await self.store.self_wake_allowed(
+            agent_id,
+            now.date().isoformat(),
+            limits.self_wakes_per_day,
+            None if plan.morning else limits.later_wakes_per_agent_per_day,
+        )
 
     async def _run(
         self,
@@ -687,8 +732,12 @@ class WakeEngine:
             initial_notice = self._record_skim(run, "generate", batch)
             memory = None
             memory_through = None
-            if run.new_session and agent.rhythm.session == "idle":
+            session_adapter = isinstance(self.adapters[agent.id], SessionAdapter)
+            show_memory = agent.memory is not None and (run.new_session or not session_adapter)
+            snapshot = None
+            if agent.memory is not None and (show_memory or run.initiative.morning is not None):
                 snapshot = await self._memory.wake_snapshot(agent, run.trace)
+            if run.new_session and agent.rhythm.session == "idle":
                 prompt, memory, run.visible_message_ids = await self._memory.idle_prompt(
                     agent,
                     run.idle_minutes,
@@ -697,6 +746,8 @@ class WakeEngine:
                     initial_notice,
                     snapshot,
                     status=self.members.status_text(agent.id),
+                    self_wake=trigger == SELF,
+                    woke_at=woke_at,
                 )
                 if snapshot is not None:
                     memory_through = batch.through or 0
@@ -707,6 +758,9 @@ class WakeEngine:
                     messages,
                     turns_left,
                     skim_notice=initial_notice,
+                    self_wake=trigger == SELF,
+                    show_memory=show_memory,
+                    snapshot=snapshot,
                 )
             schedule = self._schedules.get(agent.id)
             jittered = self._jittered.get(agent.id)
@@ -720,10 +774,11 @@ class WakeEngine:
                 if drowsy:
                     clock += "有点困了。"
                 prompt = f"{clock}\n\n{prompt}"
-            if run.morning_day is not None:
-                prompt = f"刚醒，夜里攒了 {batch.overnight_count} 条消息。\n\n{prompt}"
-                run.check_interruption()
-                await self.store.set_state(f"morning:{agent.id}", str(run.morning_day))
+            threads = snapshot.original.get("threads", "") if snapshot else ""
+            if notice := run.initiative.notice(
+                woke_at.date(), batch.overnight_count, threads, in_memory=show_memory
+            ):
+                prompt = f"{notice}\n\n{prompt}"
             final = await self._generate(
                 agent,
                 run_id,
@@ -836,6 +891,8 @@ class WakeEngine:
             else:
                 run.new_session = True
             run.new_session |= previous is None
+        if run.initiative.morning is not None and agent.rhythm.session in ("daily", "idle"):
+            run.new_session = True
         if not run.new_session:
             if previous is None:
                 raise AdapterError("no current session; an initial session ID is required")
@@ -926,6 +983,9 @@ class WakeEngine:
         text: str,
         step: TraceStep,
     ) -> bool:
+        text, reminders = parse_later(
+            text, self._now(), has_schedule=agent.schedule.online is not None
+        )
         text, status = parse_status(text)
         text, reactions = parse_reactions(text)
         text, reply_to = parse_reply_target(text)
@@ -945,6 +1005,7 @@ class WakeEngine:
                 continue  # Invalid emoji and missing targets are quiet no-ops for agents.
             step.event({"type": "reaction", "message_id": target, "emoji": emoji})
         run.check_interruption()
+        await self.store.add_reminders(agent.id, reminders)
         if status is not None:
             await self.members.set_status(agent, status)
         if SLEEP_MARKER in text:
@@ -1120,15 +1181,17 @@ class WakeEngine:
         turns_left: int | None,
         *,
         skim_notice: str | None,
+        self_wake: bool,
+        show_memory: bool,
+        snapshot: MemorySnapshot | None,
     ) -> str:
         first = None
         session_adapter = isinstance(self.adapters[agent.id], SessionAdapter)
         continuing = (
             agent.rhythm.session in ("daily", "idle") and session_adapter and not run.new_session
         )
-        if agent.memory is not None and (run.new_session or not session_adapter):
+        if show_memory:
             assert run.day is not None
-            snapshot = await self._memory.wake_snapshot(agent, run.trace)
             first, yesterday = await self._memory.daily_context(
                 date.fromisoformat(run.day), snapshot
             )
@@ -1156,4 +1219,6 @@ class WakeEngine:
             continuing=continuing,
             first_context=first,
             status=self.members.status_text(agent.id),
+            self_wake=self_wake,
+            woke_at=run.woke_at,
         )
