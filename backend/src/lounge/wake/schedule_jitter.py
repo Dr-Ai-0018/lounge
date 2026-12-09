@@ -53,6 +53,11 @@ class JitteredSchedule(DailySchedule):
                 minute + (_minute(end) - minute) % MINUTES_PER_DAY
             )
         self._starts = sorted(self._ends)
+        self._bedtime_center = None
+        if self.bedtime is not None:
+            self._bedtime_center = (
+                max(self._ends[self.bedtime.start]) if self._drowsy else self.bedtime.latest
+            )
         self._days: dict[date, _Day] = {}
         self._prepared_for: date | None = None
         settings = (sorted(windows), bedtime, drowsy, wake, str(zone))
@@ -93,10 +98,13 @@ class JitteredSchedule(DailySchedule):
             minute = _draw(start, self._wake, earliest, latest)
             times.append(_boundary(day, minute, self._zone))
         if self.bedtime is not None:
-            center = max(self._ends[self.bedtime.start]) if self._drowsy else self.bedtime.latest
-            minute = _draw(center, self._drowsy, self.bedtime.earliest, self.bedtime.latest)
+            minute = self._bedtime_minute(self._drowsy)
             times.append(_boundary(day, minute, self._zone))
         return " ".join(stamp.isoformat() for stamp in times)
+
+    def _bedtime_minute(self, spread: int) -> int:
+        assert self.bedtime is not None and self._bedtime_center is not None
+        return _draw(self._bedtime_center, spread, self.bedtime.earliest, self.bedtime.latest)
 
     def _read_day(self, day: date, stamps: str) -> _Day:
         starts = tuple(map(datetime.fromisoformat, stamps.split()))
@@ -165,6 +173,25 @@ class JitteredSchedule(DailySchedule):
             if self.online(start, chosen_at):
                 return start.astimezone(now.tzinfo)
         raise ValueError("no future online window in the prepared schedule")
+
+    def next_rest(self, now: datetime) -> datetime | None:
+        stamp = now.astimezone(UTC)
+        periods = sorted(
+            (start, end, date_, day.cutoff is not None and index == len(day.periods) - 1)
+            for date_, day in self._days.items()
+            for index, (start, end) in enumerate(day.periods)
+        )
+        rest = stamp
+        for start, end, date_, evening in periods:
+            if start > rest:
+                return rest.astimezone(now.tzinfo) if rest > stamp else None
+            if end <= stamp:
+                continue
+            if evening:
+                return _boundary(date_, self._bedtime_minute(0), self._zone).astimezone(now.tzinfo)
+            rest = max(rest, end)
+        # The last prepared interval has no known gap after it.
+        return None
 
     def morning(self, now: datetime, chosen_at: datetime | None) -> Morning | None:
         stamp = now.astimezone(UTC)

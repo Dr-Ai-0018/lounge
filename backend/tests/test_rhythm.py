@@ -757,7 +757,11 @@ async def test_clock_tick_updates_status_and_releases_resting_wake(tmp_path, clo
             tick = await asyncio.wait_for(ticks.get(), 1)
             await engine.idle()
             updates = [event["schedule"] for event in events if event["type"] == "schedule.updated"]
-            assert updates[-1]["reader"] == {"online": True, "next_online_at": None}
+            assert updates[-1]["reader"] == {
+                "online": True,
+                "next_online_at": None,
+                "next_rest_at": "2026-01-07T01:00:00+00:00",
+            }
             assert len(adapter.prompts) == 1
 
             tick.set()
@@ -796,6 +800,14 @@ def test_bedtime_cutoff_in_a_repeated_hour_stays_asleep():
     assert not schedule.online(repeated)
     assert schedule.asleep_at(repeated).isoformat() == cutoff.isoformat()
     assert schedule.next_online(repeated).isoformat() == "2026-11-01T08:30:00-05:00"
+
+
+def test_next_rest_uses_the_end_of_continuous_online_windows():
+    now = datetime(2026, 1, 6, 10, tzinfo=UTC)
+    schedule = DailySchedule(["09:00-12:00", "11:30-13:00", "13:00-14:00"])
+    assert schedule.next_rest(now) == now.replace(hour=14)
+    always_online = DailySchedule(["08:00-20:00", "20:00-08:00"])
+    assert always_online.next_rest(now) is None
 
 
 @pytest.mark.parametrize(
@@ -947,9 +959,14 @@ async def test_chosen_bedtime_survives_restart_and_skims_at_wake(tmp_path, clock
         tmp_path,
         schedule={"online": ["14:30-00:30", "08:30-13:30"], "bedtime": ["21:30", "02:30"]},
     )
-    adapter = PassScript(reply)
+    adapter = PassScript(f"{reply}[[status:明天继续]]")
     with closing(Store(config.server.data_dir, RunLogConfig(retention_runs=10))) as store:
         chat, engine = room(config, store, adapter)
+        assert engine.schedule_view(clock.now)["reader"] == {
+            "online": True,
+            "next_online_at": None,
+            "next_rest_at": "2026-01-07T02:30:00+00:00",
+        }
         await chat.post("person", "还醒着吗 @Reader")
         await engine.idle()
         assert "现在 22:00，想睡了可以带 [[sleep]]。" in adapter.prompts[0]
@@ -968,6 +985,7 @@ async def test_chosen_bedtime_survives_restart_and_skims_at_wake(tmp_path, clock
             "next_online_at": "2026-01-07T08:30:00+00:00",
         }
         assert engine.schedule_view(clock.now)["peer"]["online"]
+        assert engine.members.status_text("reader") == "明天继续"
         await engine.close()
 
     clock.advance(hours=3)
@@ -978,6 +996,7 @@ async def test_chosen_bedtime_survives_restart_and_skims_at_wake(tmp_path, clock
         await engine.wake("reader")
         await engine.idle()
         assert adapter.prompts[-1].startswith("我正在睡觉，被Person叫醒了。")
+        assert "我现在的状态：「明天继续」。" in adapter.prompts[-1]
         assert engine.schedule_view(clock.now)["reader"] == asleep
         await chat.post("person", "Kept mention @Reader")
         for index in range(32):
@@ -994,7 +1013,12 @@ async def test_chosen_bedtime_survives_restart_and_skims_at_wake(tmp_path, clock
             "Kept mention" in prompt and "Overnight 31" in prompt and "Overnight 00" not in prompt
         )
         assert "没细看" in prompt and "[[sleep]]" not in prompt
-        assert engine.schedule_view(clock.now)["reader"] == {"online": True, "next_online_at": None}
+        assert "我现在的状态：「明天继续」。" in prompt
+        assert engine.schedule_view(clock.now)["reader"] == {
+            "online": True,
+            "next_online_at": None,
+            "next_rest_at": "2026-01-07T13:30:00+00:00",
+        }
         await engine.close()
 
 
@@ -1148,6 +1172,9 @@ async def test_drowsy_cutoff_is_clamped_to_the_bedtime_range(tmp_path, monkeypat
     with closing(Store(tmp_path)) as store:
         await schedule.prepare(store, "reader", cutoff.date())
         assert schedule.online(cutoff - timedelta(minutes=1))
+        assert schedule.next_rest(cutoff - timedelta(minutes=1)).isoformat() == (
+            "2026-01-07T00:30:00+00:00"
+        )
         assert schedule.drowsy(cutoff - timedelta(minutes=30))
         assert not schedule.drowsy(cutoff - timedelta(minutes=31))
         assert schedule.asleep_at(cutoff) == cutoff
@@ -1173,6 +1200,14 @@ async def test_jitter_survives_restart_and_counts_only_the_night_in_the_first_wa
         try:
             clock.advance(minutes=59)
             await engine.load_room_state()
+            assert engine.schedule_view(clock.now)["reader"] == {
+                "online": True,
+                "next_online_at": None,
+                "next_rest_at": "2026-01-07T00:30:00+00:00",
+            }
+            assert engine.schedule_view(clock.now.replace(hour=12))["reader"]["next_rest_at"] == (
+                "2026-01-06T13:30:00+00:00"
+            )
             await engine.wake("reader")
             await engine.idle()
             assert "有点困了" not in adapter.prompts[-1]

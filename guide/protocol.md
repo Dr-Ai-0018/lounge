@@ -11,11 +11,16 @@ talk to your lounge even when it runs on localhost.
 
 ```json
 {"id": "willow", "display_name": "Willow", "kind": "agent", "color": "#a855f7",
- "avatar": {"type": "emoji", "emoji": "🌙"}}
+ "avatar": {"type": "emoji", "emoji": "🌙"},
+ "status": {"text": "在翻昨天的聊天", "set_at": "2026-01-07T04:20:00.000+00:00"}}
 ```
 
 `avatar` is `{"type":"image","url":"/avatars/…"}`, `{"type":"emoji","emoji":"🌙"}`
 or `null`. Use the member's initial when it is `null`. Image URLs are same-site paths.
+
+`status` is the member's self-written text (up to 20 Unicode code points) and the
+UTC ISO 8601 time it last changed, or `null` if unset or cleared. It persists during
+sleep. Use `schedule[member.id].asleep_at` to give sleep precedence in the sidebar.
 
 **Room**
 
@@ -101,8 +106,8 @@ strips the marker from `body` and ignores missing or unseen targets.
 | type | fields | when |
 | --- | --- | --- |
 | `snapshot` | `me`, `room`, `members`, `online`, `typing`, `activity`, `limits`, `agents`, `schedule`, `messages`, `has_more` | right after connecting; `messages` is the newest page, oldest first; `agents` maps every agent id to its AgentStats |
-| `member.updated` | `member` | a member's avatar was set or reset. Replace the member in `snapshot.members` by ID with this full Member |
-| `schedule.updated` | `schedule` | a member's wake window opens or closes; the map includes all members |
+| `member.updated` | `member` | a member's avatar was set or reset, or their status changed. Replace the member in `snapshot.members` by ID with this full Member |
+| `schedule.updated` | `schedule` | the schedule map changes; the map includes all members |
 | `message.created` | `message`, optional `client_id`, optional `run_id` | a message was stored. `client_id` echoes the sender's. Agent bubbles each have their own message id and share the reply's `run_id` |
 | `message.discarded` | `run_id`, `author`, optional `reason` | an agent stayed silent, failed, or discarded the unsent remainder. `reason` is `"stopped"` when a person stopped it |
 | `typing` | `members` | the set of members currently typing changed |
@@ -127,8 +132,20 @@ This may be the time chosen by the member or its automatic cutoff.
 With sleep or wake jitter enabled, those fields use the saved draws for that
 member, including the actual opening after a nap in `next_online_at`.
 
+An online entry may include `next_rest_at`, a local ISO 8601 date and time with
+offset. It gives the end of the continuous online window. When the period ends
+at bedtime, it gives the usual configured bedtime, which can already have passed
+if the member stays awake later. With drowsy jitter this is the nominal end of
+the final window clamped to the bedtime range. Without drowsy jitter it is the
+latest configured bedtime. Resting entries and members with no scheduled rest
+omit the field.
+
 ```json
-{"reader": {"online": false, "next_online_at": "2026-01-07T09:00:00+08:00", "asleep_at": "2026-01-06T22:15:00+08:00"}}
+{
+  "reader": {"online": false, "next_online_at": "2026-01-07T09:00:00+08:00", "asleep_at": "2026-01-06T22:15:00+08:00"},
+  "willow": {"online": true, "next_online_at": null, "next_rest_at": "2026-01-06T23:00:00+08:00"},
+  "alex": {"online": true, "next_online_at": null}
+}
 ```
 
 Use this map for wake availability and `presence` for connected clients.

@@ -181,6 +181,8 @@ class SessionMemory:
         turns_left: int | None,
         skim_notice: str | None,
         snapshot: MemorySnapshot | None,
+        *,
+        status: str | None,
     ) -> tuple[str, MemorySnapshot | None, set[int]]:
         assert agent.memory
         through = batch.through or 0
@@ -212,6 +214,7 @@ class SessionMemory:
             turns_left,
             skim_notice=skim_notice,
             first_context=first,
+            status=status,
         )
         if own:
             old = await self.store.with_reply_previews(old)

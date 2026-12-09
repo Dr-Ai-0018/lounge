@@ -30,7 +30,6 @@ from .adapters import AdapterError
 from .auth import COOKIE_NAME, SESSION_CLOSE_CODE, Auth, require_credentials, session_digest
 from .auth_http import mount_auth, origin_allowed, require_room_origin
 from .avatar_http import mount_avatars
-from .avatars import Avatars
 from .chat import ChatError, ChatService
 from .config import LoungeConfig
 from .hub import HUMAN_TYPING_TTL, Client, Hub
@@ -65,11 +64,8 @@ def create_app(config: LoungeConfig) -> FastAPI:
                     "marked %d wake runs left over from a previous crash as interrupted", stale
                 )
             hub = Hub()
-            avatars = Avatars(config.server.data_dir, store, hub)
-            await avatars.load(config.members)
             app.state.store = store
             app.state.hub = hub
-            app.state.avatars = avatars
             chat = ChatService(config, store, hub)
             engine = WakeEngine(config, store, hub, chat)
             try:
@@ -156,9 +152,8 @@ def create_app(config: LoungeConfig) -> FastAPI:
         # Register first so nothing that happens from here on is missed; the client's queue
         # holds those events until the snapshot below has been sent.
         client = hub.join(ws, me)
-        avatars: Avatars = app.state.avatars
         # Capture members before yielding so queued updates follow this view in order.
-        members = [avatars.member_view(member) for member in config.members]
+        members = [engine.members.member_view(member) for member in config.members]
         writer: asyncio.Task[None] | None = None
         try:
             recent = await store.messages_before(None, page + 1)

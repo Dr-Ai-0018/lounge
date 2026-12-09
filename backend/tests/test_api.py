@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
+from test_cli_adapters import fake_exe
 
 from lounge.api import create_app, origin_allowed
 from lounge.config import LoungeConfig
@@ -39,10 +40,10 @@ def client(tmp_path, monkeypatch):
         yield c
 
 
-def recv_until(ws, kind):
+def recv_until(ws, *kinds):
     while True:
         event = ws.receive_json()
-        if event["type"] == kind:
+        if event["type"] in kinds:
             return event
 
 
@@ -67,6 +68,7 @@ def test_snapshot_and_message_fanout(client):
         snap = recv_until(a, "snapshot")
         assert snap["me"] == "alex"
         assert [m["id"] for m in snap["members"]] == ["alex", "willow"]
+        assert [m["status"] for m in snap["members"]] == [None, None]
         assert snap["messages"] == [] and snap["has_more"] is False
         assert snap["limits"] == {"turns_per_day": 20, "turns_used_today": 0}
         assert snap["schedule"] == {
@@ -90,6 +92,73 @@ def test_snapshot_and_message_fanout(client):
             assert ev["message"]["body"] == "hi @willow"
             assert ev["message"]["author"] == "alex"
             assert ev["message"]["meta"] == {"mentions": ["willow"]}
+
+
+def test_codex_status_fanout_persistence_and_clear(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOUNGE_TOKEN", raising=False)
+    executable = fake_exe(
+        tmp_path,
+        """
+prompt = sys.stdin.read()
+assert "[[status:…]]" in prompt
+if "我现在的状态：未设置。" in prompt:
+    reply = "[[status:在翻昨天的聊天]]"
+else:
+    assert "我现在的状态：「在翻昨天的聊天」。" in prompt
+    reply = "翻完啦[[status:]]"
+with open(sys.argv[sys.argv.index("-o") + 1], "w", encoding="utf-8") as out:
+    out.write(reply)
+print(json.dumps({"type": "thread.started", "thread_id": "room-thread"}))
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": reply}}))
+print(json.dumps({"type": "turn.completed"}))
+""",
+    )
+    data = make_config(tmp_path).model_dump()
+    data["members"][1]["adapter"] = {
+        "type": "codex_cli",
+        "executable": executable,
+        "session_id": "room-thread",
+    }
+    config = LoungeConfig.model_validate(data)
+    wake = {"type": "agent.wake", "member_id": "willow"}
+    with (
+        TestClient(create_app(config)) as client,
+        client.websocket_connect("/ws") as first,
+        client.websocket_connect("/ws") as second,
+    ):
+        initial = recv_until(first, "snapshot")["members"][1]
+        recv_until(second, "snapshot")
+        first.send_json(wake)
+        update = recv_until(first, "member.updated", "agent.stats")
+        assert update["type"] == "member.updated", update
+        assert recv_until(second, "member.updated", "agent.stats") == update
+        saved = update["member"]["status"]
+        assert update["member"] == {**initial, "status": saved}
+        assert saved["text"] == "在翻昨天的聊天"
+        assert datetime.fromisoformat(saved["set_at"]).tzinfo == UTC
+        stats = recv_until(first, "agent.stats")["stats"]
+        assert stats["last_run"]["status"] == "pass"
+
+    with (
+        TestClient(create_app(config)) as client,
+        client.websocket_connect("/ws") as ws,
+    ):
+        snapshot = recv_until(ws, "snapshot")
+        assert snapshot["messages"] == []
+        assert snapshot["members"][1] == update["member"]
+        ws.send_json(wake)
+        cleared = recv_until(ws, "member.updated", "agent.stats")
+        assert cleared == {"type": "member.updated", "member": initial}
+        reply = recv_until(ws, "message.created", "agent.stats")
+        assert reply["type"] == "message.created", reply
+        assert reply["message"]["body"] == "翻完啦"
+        assert recv_until(ws, "agent.stats")["stats"]["last_run"]["status"] == "ok"
+
+    with (
+        TestClient(create_app(config)) as client,
+        client.websocket_connect("/ws") as ws,
+    ):
+        assert recv_until(ws, "snapshot")["members"][1] == initial
 
 
 def test_resting_member_can_be_woken_over_websocket(tmp_path, monkeypatch):

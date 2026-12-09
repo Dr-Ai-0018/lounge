@@ -32,6 +32,7 @@ from ..adapters.claude_cli import ClaudeCliAdapter
 from ..chat import ChatError, ChatService
 from ..config import SKIM_RECENT_MESSAGES, LoungeConfig, MemberConfig
 from ..hub import Hub
+from ..members import Members
 from ..store import Message, Store, UnreadBatch
 from .bubbles import split_bubbles
 from .keepalive import refresh_cache
@@ -47,6 +48,7 @@ from .prompt import (
     parse_reactions,
     parse_reply,
     parse_reply_target,
+    parse_status,
 )
 from .rhythm import MemorySnapshot, SessionMemory
 from .schedule import DailySchedule
@@ -135,6 +137,7 @@ class WakeEngine:
         self.store = store
         self.hub = hub
         self.chat = chat
+        self.members = Members(config.server.data_dir, store, hub)
         self.adapters = adapters or {
             a.id: build_adapter(a.adapter) for a in config.agents if a.adapter is not None
         }
@@ -177,6 +180,7 @@ class WakeEngine:
     # -- public ---------------------------------------------------------------
 
     async def load_room_state(self) -> None:
+        await self.members.load(self.config.members)
         self._quiet = await self.store.get_state(QUIET_KEY, "0") == "1"
         for agent_id, schedule in self._schedules.items():
             if schedule.bedtime and (stamp := await self.store.get_state(f"asleep:{agent_id}")):
@@ -378,6 +382,8 @@ class WakeEngine:
                 entry["next_online_at"] = schedule.next_online(now, chosen_at).isoformat()
                 if (asleep_at := schedule.asleep_at(now, chosen_at)) is not None:
                     entry["asleep_at"] = asleep_at.isoformat()
+            elif schedule and (next_rest := schedule.next_rest(now)) is not None:
+                entry["next_rest_at"] = next_rest.isoformat()
             result[agent_id] = entry
         return result
 
@@ -684,7 +690,13 @@ class WakeEngine:
             if run.new_session and agent.rhythm.session == "idle":
                 snapshot = await self._memory.wake_snapshot(agent, run.trace)
                 prompt, memory, run.visible_message_ids = await self._memory.idle_prompt(
-                    agent, run.idle_minutes, batch, turns_left, initial_notice, snapshot
+                    agent,
+                    run.idle_minutes,
+                    batch,
+                    turns_left,
+                    initial_notice,
+                    snapshot,
+                    status=self.members.status_text(agent.id),
                 )
                 if snapshot is not None:
                     memory_through = batch.through or 0
@@ -914,6 +926,7 @@ class WakeEngine:
         text: str,
         step: TraceStep,
     ) -> bool:
+        text, status = parse_status(text)
         text, reactions = parse_reactions(text)
         text, reply_to = parse_reply_target(text)
         if reply_to not in run.visible_message_ids:
@@ -932,11 +945,13 @@ class WakeEngine:
                 continue  # Invalid emoji and missing targets are quiet no-ops for agents.
             step.event({"type": "reaction", "message_id": target, "emoji": emoji})
         run.check_interruption()
+        if status is not None:
+            await self.members.set_status(agent, status)
         if SLEEP_MARKER in text:
             await self._choose_bedtime(agent, run, step)
         if bubbles:
             await self._post_bubbles(agent.id, run_id, run, bubbles, ended, step, reply_to=reply_to)
-        return bool(bubbles) or not reactions
+        return bool(bubbles) or (not reactions and status is None)
 
     async def _choose_bedtime(self, agent: MemberConfig, run: _ActiveRun, step: TraceStep) -> None:
         agent_id = agent.id
@@ -1140,4 +1155,5 @@ class WakeEngine:
             skim_notice=skim_notice,
             continuing=continuing,
             first_context=first,
+            status=self.members.status_text(agent.id),
         )

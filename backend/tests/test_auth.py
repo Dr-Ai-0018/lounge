@@ -165,6 +165,7 @@ def test_avatar_persistence_cleanup_and_broadcast(config, clock):
                 "kind": "agent",
                 "color": None,
                 "avatar": {"type": "image", "url": url},
+                "status": None,
             }
             for socket in (first, second):
                 assert recv_until(socket, "member.updated") == {

@@ -5,9 +5,11 @@ from lounge.store import Message
 from lounge.wake.prompt import (
     MarkerFilter,
     build_prompt,
+    parse_look,
     parse_reactions,
     parse_reply,
     parse_reply_target,
+    parse_status,
 )
 
 
@@ -46,11 +48,31 @@ def test_prompt_reads_like_a_notification_not_a_role_brief():
     assert "You're Willow. Just be yourself." in prompt
     assert "each line you write goes out as its own message" in prompt
     assert prompt.count("[[reply:#42]]") == 1
+    assert "我现在的状态：未设置。 [[status:…]]" in prompt
     assert "@Rowan wakes only Rowan." in prompt
     assert "@alex" not in prompt and "@willow" not in prompt
     assert prompt.endswith("[#7 2026-12-07 22:46 Alex]\nhi\n")
     with_persona = build_prompt(config, config.agents[0], [message], "我就是我", None)
     assert "我就是我" in with_persona and "Just be yourself" not in with_persona
+    continuing = build_prompt(
+        config, config.agents[0], [message], None, None, continuing=True, status="散步"
+    )
+    assert "我现在的状态：「散步」。" in continuing
+    assert "[[status:" not in continuing
+
+
+def test_status_strips_markers_and_truncates_the_last_update():
+    long_status = "字" * 60
+    text = f"hi[[status:旧状态]] [[status:{long_status}]]there"
+    assert parse_status(text) == ("hi there", "字" * 20)
+    assert parse_status("[[status:旧状态]][[status:]]") == ("", "")
+    assert parse_status("[[status: 第一行\n第二行 ]]") == ("", "第一行 第二行")
+    assert parse_status("hi") == ("hi", None)
+    filtered = MarkerFilter()
+    assert "".join(filtered.feed(char) for char in text) == "hi there"
+    assert not MarkerFilter().feed(f"[[status:{long_status}]]")
+    embedded = "[[status:在看 [[look:#42]]"
+    assert parse_look(embedded) == (embedded, None)
 
 
 @pytest.mark.parametrize(
