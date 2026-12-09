@@ -10,11 +10,13 @@ import Composer from './components/Composer.vue'
 import Login from './components/Login.vue'
 import TypingBar from './components/TypingBar.vue'
 import { createRoomStore } from './stores/room'
+import { useAttention } from './lib/attention'
 import type { ChatRow } from './stores/room'
 
 type Panel = { kind: 'room' } | { kind: 'member', id: string }
 
 const room = createRoomStore()
+const attention = useAttention(room)
 const list = ref<InstanceType<typeof MessageList>>()
 const drawer = ref(false)
 const panel = ref<Panel | null>(null)
@@ -57,7 +59,7 @@ onBeforeUnmount(room.stop)
   <Login v-if="room.state.auth === 'login'" @done="room.start" />
   <div v-else-if="room.state.auth === 'checking'" class="login-wait" aria-busy="true" />
   <div v-else class="lounge" :class="{ 'has-panel': panel }">
-    <Sidebar :room="room" :open="drawer" :selected="selected" @select="selectMember" @close="drawer = false" />
+    <Sidebar :room="room" :attention="attention" :open="drawer" :selected="selected" @select="selectMember" @close="drawer = false" />
     <main class="chat-pane">
       <Header :room="room" :info-open="panel?.kind === 'room'" @menu="drawer = true" @info="toggleInfo" />
       <div v-if="room.state.connection !== 'connected'" class="connection-strip" :class="{ offline: room.state.connection === 'disconnected' }" role="status">

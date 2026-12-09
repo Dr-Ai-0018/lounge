@@ -91,6 +91,31 @@ function restingLabel(rest: ScheduleEntry): string {
   return time ? `${label} · ${Number(time[1])}:${time[2]} ${action}` : label
 }
 
+/** The wake button's hint: resting members can still be woken on purpose. */
+export function wakeHint(state: PresenceState, member: Member): string {
+  const rest = state.schedule?.[member.id]
+  if (!rest || rest.online) return `叫醒${member.display_name}`
+  return `${member.display_name}${rest.asleep_at ? '睡着了' : '在休息'}，按一下把人叫起来`
+}
+
+/** The wall-clock "H:MM" of a server timestamp, as the room's clock wrote it. */
+function clock(stamp: string): string | null {
+  const time = stamp.match(/T(\d{2}):(\d{2})/)
+  return time ? `${Number(time[1])}:${time[2]}` : null
+}
+
+/** An online agent's life line: what they wrote about themselves, and when they rest next. */
+export function lifeLine(state: PresenceState, member: Member, now = Date.now()): string {
+  const parts = [member.status?.text || '在客厅']
+  const rest = state.schedule?.[member.id]?.next_rest_at
+  if (rest && Date.parse(rest) > now) {
+    const time = clock(rest)
+    const hour = Number(rest.match(/T(\d{2})/)?.[1])
+    if (time) parts.push(`${time} ${hour >= 19 || hour < 5 ? '睡' : '休息'}`)
+  }
+  return parts.join(' · ')
+}
+
 /** What a member is up to right now, as a short label and a tone for the status dot. */
 export function presence(state: PresenceState, member: Member): { label: string, tone: PresenceTone } {
   if (state.activity[member.id] === 'thinking') return { label: '在想…', tone: 'thinking' }

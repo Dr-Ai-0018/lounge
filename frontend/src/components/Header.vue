@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, watch } from 'vue'
+import { computed } from 'vue'
 import type { RoomStore } from '../stores/room'
 import { joinNames } from '../lib/presentation'
 
@@ -31,7 +31,6 @@ const status = computed(() => {
   return parts.join(' · ') || '只有你在'
 })
 
-watch(() => props.room.roomName.value, (name) => { document.title = name }, { immediate: true })
 </script>
 
 <template>

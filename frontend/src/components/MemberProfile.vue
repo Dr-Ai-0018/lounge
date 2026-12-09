@@ -4,7 +4,7 @@ import { computed, ref, watch } from 'vue'
 import type { RoomStore } from '../stores/room'
 import TraceView from './TraceView.vue'
 import AvatarEditor from './AvatarEditor.vue'
-import { RUN_STATUS, ago, duration, memberColor, money, presence } from '../lib/presentation'
+import { RUN_STATUS, ago, duration, memberColor, money, presence, wakeHint, lifeLine } from '../lib/presentation'
 
 const props = defineProps<{ room: RoomStore, id: string }>()
 const member = computed(() => props.room.member(props.id))
@@ -14,6 +14,7 @@ const isAgent = computed(() => member.value.kind === 'agent')
 const stats = computed(() => props.room.state.agents[props.id])
 const runs = computed(() => props.room.state.runs[props.id])
 const running = computed(() => Boolean(props.room.state.activity[props.id]))
+const resting = computed(() => status.value.tone === 'resting')
 const opened = ref<number | null>(null)
 watch(() => props.id, () => { opened.value = null })
 
@@ -40,7 +41,7 @@ watch(() => [isAgent.value, props.room.state.loaded, stats.value] as const, ([ag
       </div>
       <div>
         <dt>现在</dt>
-        <dd class="profile-status" :class="status.tone"><span class="status-dot" aria-hidden="true" />{{ status.label }}</dd>
+        <dd class="profile-status" :class="status.tone"><span class="status-dot" aria-hidden="true" />{{ isAgent && status.tone === 'idle' ? lifeLine(room.state, member) : status.label }}</dd>
       </div>
       <template v-if="isAgent && stats">
         <div>
@@ -61,7 +62,7 @@ watch(() => [isAgent.value, props.room.state.loaded, stats.value] as const, ([ag
     <div v-if="isAgent && room.state.loaded" class="profile-actions">
       <button v-if="running" class="pill-button danger" @click="room.stopAgent(id)">让{{ member.display_name }}停下</button>
       <button v-else class="pill-button" @click="room.wakeAgent(id)">叫醒{{ member.display_name }}</button>
-      <p class="muted-note">{{ running ? '正在说的话会作废，不算轮次' : '会看看最近的消息再决定说不说话，不算今日轮次' }}</p>
+      <p class="muted-note">{{ running ? '正在说的话会作废，不算轮次' : resting ? wakeHint(room.state, member) + '；回完会接着睡' : '会看看最近的消息再决定说不说话，不算今日轮次' }}</p>
     </div>
 
     <section v-if="isAgent" class="runs">

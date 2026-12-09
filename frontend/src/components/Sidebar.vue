@@ -3,11 +3,12 @@ import MemberAvatar from './MemberAvatar.vue'
 import { computed, ref } from 'vue'
 import type { RoomStore } from '../stores/room'
 import type { Member } from '../lib/protocol'
-import { memberColor, money, presence } from '../lib/presentation'
+import type { Attention } from '../lib/attention'
+import { lifeLine, memberColor, money, presence, wakeHint } from '../lib/presentation'
 import { useOverlay } from '../lib/overlay'
 import SkyWindow from './SkyWindow.vue'
 
-const props = defineProps<{ room: RoomStore, open: boolean, selected: string | null }>()
+const props = defineProps<{ room: RoomStore, attention: Attention, open: boolean, selected: string | null }>()
 const emit = defineEmits<{ select: [id: string], close: [] }>()
 const el = ref<HTMLElement>()
 
@@ -30,17 +31,25 @@ const budget = computed(() => {
 })
 
 function detail(member: Member): string {
-  const label = status(member).label
+  return status(member).tone === 'idle' ? lifeLine(props.room.state, member) : status(member).label
+}
+
+function today(member: Member): string | undefined {
   const stats = props.room.state.agents[member.id]
-  if (!stats || status(member).tone !== 'idle') return label
-  const parts = [`今天 ${stats.runs_today} 次`]
+  if (!stats) return undefined
+  const parts = [`今天被叫醒 ${stats.runs_today} 次`]
   if (stats.cost_today_usd) parts.push(money(stats.cost_today_usd))
-  return `${label} · ${parts.join(' · ')}`
+  return parts.join(' · ')
 }
 
 function running(member: Member): boolean {
   return Boolean(props.room.state.activity[member.id])
 }
+
+const notifyHint = computed(() => {
+  if (props.attention.denied.value) return '浏览器拦住了通知，要在网站设置里允许'
+  return props.attention.enabled.value ? '桌面通知已开：页面在后台时有新消息会提醒。点一下关闭' : '桌面通知：页面在后台时有新消息提醒你'
+})
 
 useOverlay(() => props.open, el, () => emit('close'))
 </script>
@@ -70,6 +79,7 @@ useOverlay(() => props.open, el, () => emit('close'))
               :class="{ active: selected === member.id, [status(member).tone]: true }"
               :aria-current="selected === member.id ? 'true' : undefined"
               :style="{ '--member-color': memberColor(member) }"
+              :title="member.kind === 'agent' ? today(member) : undefined"
               @click="emit('select', member.id)"
             >
               <span class="avatar-wrap">
@@ -85,7 +95,7 @@ useOverlay(() => props.open, el, () => emit('close'))
               <button v-if="running(member)" class="row-action stop" :aria-label="`让${member.display_name}停下`" :title="`让${member.display_name}停下`" @click="room.stopAgent(member.id)">
                 <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><rect x="5.5" y="5.5" width="9" height="9" rx="2" fill="currentColor" /></svg>
               </button>
-              <button v-else class="row-action" :aria-label="`叫醒${member.display_name}`" :title="`叫醒${member.display_name}`" @click="room.wakeAgent(member.id)">
+              <button v-else class="row-action" :aria-label="wakeHint(room.state, member)" :title="wakeHint(room.state, member)" @click="room.wakeAgent(member.id)">
                 <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M10 3.5a4.5 4.5 0 0 0-4.5 4.5v2.6L4 13.2h12l-1.5-2.6V8A4.5 4.5 0 0 0 10 3.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" /><path d="M8.2 15.6a1.9 1.9 0 0 0 3.6 0" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
               </button>
             </template>
@@ -112,6 +122,10 @@ useOverlay(() => props.open, el, () => emit('close'))
           <strong>{{ me.display_name }}</strong>
           <small>{{ room.state.connection === 'connected' ? '在客厅里' : '正在回来…' }}</small>
         </span>
+      </button>
+      <button v-if="attention.supported" class="icon-button notify-toggle" :class="{ on: attention.enabled.value }" role="switch" :aria-checked="attention.enabled.value"
+        aria-label="桌面通知" :title="notifyHint" @click="attention.toggle()">
+        <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h9A1.5 1.5 0 0 1 16 5.5v6a1.5 1.5 0 0 1-1.5 1.5H9l-3.5 3v-3h0A1.5 1.5 0 0 1 4 11.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" /><circle v-if="attention.enabled.value" cx="15.5" cy="4.5" r="2.5" fill="currentColor" /></svg>
       </button>
       <button v-if="room.state.room && room.state.loaded" class="icon-button quiet-toggle" :class="{ on: quiet }" role="switch" :aria-checked="quiet"
         aria-label="全屋静音" :title="quiet ? '全屋静音中：消息照存，不叫醒 AI。点一下恢复' : '全屋静音：开启后 AI 不会被叫醒'" @click="room.setQuiet(!quiet)">
