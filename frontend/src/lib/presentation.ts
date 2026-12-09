@@ -91,6 +91,13 @@ function restingLabel(rest: ScheduleEntry): string {
   return time ? `${label} · ${Number(time[1])}:${time[2]} ${action}` : label
 }
 
+/** The wake button's hint: resting members can still be woken on purpose. */
+export function wakeHint(state: PresenceState, member: Member): string {
+  const rest = state.schedule?.[member.id]
+  if (!rest || rest.online) return `叫醒${member.display_name}`
+  return `${member.display_name}${rest.asleep_at ? '睡着了' : '在休息'}，按一下把人叫起来`
+}
+
 /** What a member is up to right now, as a short label and a tone for the status dot. */
 export function presence(state: PresenceState, member: Member): { label: string, tone: PresenceTone } {
   if (state.activity[member.id] === 'thinking') return { label: '在想…', tone: 'thinking' }

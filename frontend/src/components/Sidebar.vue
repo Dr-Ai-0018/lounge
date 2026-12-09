@@ -3,7 +3,7 @@ import MemberAvatar from './MemberAvatar.vue'
 import { computed, ref } from 'vue'
 import type { RoomStore } from '../stores/room'
 import type { Member } from '../lib/protocol'
-import { memberColor, money, presence } from '../lib/presentation'
+import { memberColor, money, presence, wakeHint } from '../lib/presentation'
 import { useOverlay } from '../lib/overlay'
 import SkyWindow from './SkyWindow.vue'
 
@@ -85,7 +85,7 @@ useOverlay(() => props.open, el, () => emit('close'))
               <button v-if="running(member)" class="row-action stop" :aria-label="`让${member.display_name}停下`" :title="`让${member.display_name}停下`" @click="room.stopAgent(member.id)">
                 <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><rect x="5.5" y="5.5" width="9" height="9" rx="2" fill="currentColor" /></svg>
               </button>
-              <button v-else class="row-action" :aria-label="`叫醒${member.display_name}`" :title="`叫醒${member.display_name}`" @click="room.wakeAgent(member.id)">
+              <button v-else class="row-action" :aria-label="wakeHint(room.state, member)" :title="wakeHint(room.state, member)" @click="room.wakeAgent(member.id)">
                 <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="M10 3.5a4.5 4.5 0 0 0-4.5 4.5v2.6L4 13.2h12l-1.5-2.6V8A4.5 4.5 0 0 0 10 3.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" /><path d="M8.2 15.6a1.9 1.9 0 0 0 3.6 0" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
               </button>
             </template>

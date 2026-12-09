@@ -295,7 +295,11 @@ export function createRoomStore() {
     state,
     stopAgent: (id: string) => socket.send({ type: 'agent.stop', member_id: id }),
     wakeAgent(id: string) {
-      if (socket.send({ type: 'agent.wake', member_id: id })) notify(`去叫${member(id).display_name}了`)
+      const name = member(id).display_name
+      const rest = state.schedule?.[id]
+      if (socket.send({ type: 'agent.wake', member_id: id })) {
+        notify(rest && !rest.online ? `去把${name}叫起来了` : `去叫${name}了`)
+      }
     },
     setQuiet: (quiet: boolean) => socket.send({ type: 'room.quiet', quiet }),
     listRuns: (id: string) => socket.send({ type: 'runs.list', member_id: id }),
@@ -349,6 +353,8 @@ function translateError(message: string): string {
   const length = message.match(/^message is longer than (\d+) characters$/)
   if (length) return `消息过长，最多允许 ${length[1]} 个字符。`
   if (/reply_to|reply target|replied|reply.*exist/i.test(message)) return '被回复的消息不存在。'
+  if (message === 'this member is resting') return '对方正在休息，现在叫不醒。'
+  if (message === 'this adapter does not support sessions') return '这个成员不支持新开会话。'
   return '请求未被接受，请检查消息内容后重试。'
 }
 
