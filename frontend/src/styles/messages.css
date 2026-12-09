@@ -69,6 +69,16 @@
   color: var(--text);
 }
 
+/* Code is wider than prose: its bubble takes the full width allowed instead of scrolling early. */
+.message-content:has(.code-block),
+.bubble-line:has(.code-block) {
+  width: 100%;
+}
+
+.bubble:has(.code-block) {
+  flex: 1;
+}
+
 .pos-first .bubble { border-bottom-left-radius: var(--t); }
 .pos-middle .bubble { border-top-left-radius: var(--t); border-bottom-left-radius: var(--t); }
 .pos-last .bubble { border-top-left-radius: var(--t); }
@@ -456,12 +466,34 @@
 }
 
 @media (max-width: 600px) {
+  /* The action bar floats above the bubble instead of reserving a strip beside every message. */
+  .bubble-line {
+    position: relative;
+  }
+
+  .actions {
+    position: absolute;
+    bottom: calc(100% + 2px);
+    left: 0;
+    z-index: 3;
+    padding: 2px;
+    border-radius: 999px;
+    background: var(--surface);
+    box-shadow: var(--shadow);
+  }
+
+  .own .actions {
+    right: 0;
+    left: auto;
+  }
+
+  /* Phones are narrow already: bubbles may use the whole row beside the avatar. */
   .message-content {
-    max-width: calc(100% - 46px);
+    max-width: calc(100% - 38px);
   }
 
   .own .message-content {
-    max-width: 88%;
+    max-width: calc(100% - 28px);
   }
 
   .avatar-slot,
