@@ -4,7 +4,7 @@ import { computed, ref } from 'vue'
 import type { RoomStore } from '../stores/room'
 import type { Member } from '../lib/protocol'
 import type { Attention } from '../lib/attention'
-import { memberColor, money, presence, wakeHint } from '../lib/presentation'
+import { lifeLine, memberColor, money, presence, wakeHint } from '../lib/presentation'
 import { useOverlay } from '../lib/overlay'
 import SkyWindow from './SkyWindow.vue'
 
@@ -31,12 +31,15 @@ const budget = computed(() => {
 })
 
 function detail(member: Member): string {
-  const label = status(member).label
+  return status(member).tone === 'idle' ? lifeLine(props.room.state, member) : status(member).label
+}
+
+function today(member: Member): string | undefined {
   const stats = props.room.state.agents[member.id]
-  if (!stats || status(member).tone !== 'idle') return label
-  const parts = [`今天 ${stats.runs_today} 次`]
+  if (!stats) return undefined
+  const parts = [`今天被叫醒 ${stats.runs_today} 次`]
   if (stats.cost_today_usd) parts.push(money(stats.cost_today_usd))
-  return `${label} · ${parts.join(' · ')}`
+  return parts.join(' · ')
 }
 
 function running(member: Member): boolean {
@@ -76,6 +79,7 @@ useOverlay(() => props.open, el, () => emit('close'))
               :class="{ active: selected === member.id, [status(member).tone]: true }"
               :aria-current="selected === member.id ? 'true' : undefined"
               :style="{ '--member-color': memberColor(member) }"
+              :title="member.kind === 'agent' ? today(member) : undefined"
               @click="emit('select', member.id)"
             >
               <span class="avatar-wrap">

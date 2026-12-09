@@ -6,6 +6,8 @@ export interface Member {
   color?: string | null
   /** A chosen picture or emoji; null or missing shows the initials. */
   avatar?: Avatar | null
+  /** A line the member wrote about what they are up to; null or missing when cleared. */
+  status?: { text: string, set_at: string } | null
 }
 
 export type Avatar = { type: 'image', url: string } | { type: 'emoji', emoji: string }
@@ -22,6 +24,8 @@ export interface ScheduleEntry {
   online: boolean
   next_online_at: string | null
   asleep_at?: string
+  /** While online: when the current stretch ends (a nap, or the usual bedtime). */
+  next_rest_at?: string
 }
 
 export interface Limits {
@@ -214,7 +218,8 @@ function schedule(value: unknown): value is Record<string, ScheduleEntry> {
   return object(value) && Object.values(value).every((entry) => object(entry)
     && typeof entry.online === 'boolean'
     && (entry.next_online_at === null || typeof entry.next_online_at === 'string')
-    && (entry.asleep_at === undefined || typeof entry.asleep_at === 'string'))
+    && (entry.asleep_at === undefined || typeof entry.asleep_at === 'string')
+    && (entry.next_rest_at === undefined || typeof entry.next_rest_at === 'string'))
 }
 
 function messages(value: unknown): value is Message[] {
@@ -228,6 +233,8 @@ function member(value: unknown): value is Member {
     && (value.kind === 'human' || value.kind === 'agent')
     && (value.color == null || typeof value.color === 'string')
     && (value.avatar == null || avatar(value.avatar))
+    && (value.status == null || (object(value.status)
+      && typeof value.status.text === 'string' && typeof value.status.set_at === 'string'))
 }
 
 function avatar(value: unknown): value is Avatar {

@@ -4,7 +4,7 @@ import { computed, ref, watch } from 'vue'
 import type { RoomStore } from '../stores/room'
 import TraceView from './TraceView.vue'
 import AvatarEditor from './AvatarEditor.vue'
-import { RUN_STATUS, ago, duration, memberColor, money, presence, wakeHint } from '../lib/presentation'
+import { RUN_STATUS, ago, duration, memberColor, money, presence, wakeHint, lifeLine } from '../lib/presentation'
 
 const props = defineProps<{ room: RoomStore, id: string }>()
 const member = computed(() => props.room.member(props.id))
@@ -41,7 +41,7 @@ watch(() => [isAgent.value, props.room.state.loaded, stats.value] as const, ([ag
       </div>
       <div>
         <dt>现在</dt>
-        <dd class="profile-status" :class="status.tone"><span class="status-dot" aria-hidden="true" />{{ status.label }}</dd>
+        <dd class="profile-status" :class="status.tone"><span class="status-dot" aria-hidden="true" />{{ isAgent && status.tone === 'idle' ? lifeLine(room.state, member) : status.label }}</dd>
       </div>
       <template v-if="isAgent && stats">
         <div>

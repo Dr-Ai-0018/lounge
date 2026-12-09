@@ -48,6 +48,19 @@ test('schedule events display sleep separately from a scheduled break', () => {
   assert.equal(parseSchedule({ ...rest, asleep_at: true }), null)
 })
 
+test('online agents show their own status and when they rest next', () => {
+  const now = Date.parse('2026-01-07T10:00:00+08:00')
+  const willow = { ...members[1], status: { text: '在翻昨天的聊天', set_at: '2026-01-07T01:00:00Z' } }
+  const state = { activity: {}, typing: [], schedule: { willow: { online: true, next_online_at: null, next_rest_at: '2026-01-07T13:30:00+08:00' } } }
+  assert.equal(presentation.lifeLine(state, willow, now), '在翻昨天的聊天 · 13:30 休息')
+  state.schedule.willow.next_rest_at = '2026-01-08T01:00:00+08:00'
+  assert.equal(presentation.lifeLine(state, { ...willow, status: null }, now), '在客厅 · 1:00 睡')
+  state.schedule.willow.next_rest_at = '2026-01-07T09:00:00+08:00'
+  assert.equal(presentation.lifeLine(state, willow, now), '在翻昨天的聊天')
+  const event = protocol.parseServerEvent(JSON.stringify({ type: 'member.updated', member: { ...willow, status: { text: 1 } } }))
+  assert.equal(event, null)
+})
+
 test('markdown never renders raw html, scripts or javascript: links', () => {
   const html = markdown.renderMarkdown([
     '<img src=x onerror="alert(1)">',
