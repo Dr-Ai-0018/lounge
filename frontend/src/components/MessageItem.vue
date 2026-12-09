@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import MemberAvatar from './MemberAvatar.vue'
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { memberColor, summary } from '../lib/presentation'
 import { renderMarkdown } from '../lib/markdown'
 import type { GroupPosition } from '../lib/timeline'
@@ -44,6 +44,7 @@ const traceOpen = ref(false)
 const showActions = ref(false)
 const picking = ref(false)
 const pickButton = ref<HTMLButtonElement>()
+const root = ref<HTMLElement>()
 const choices = computed(() => props.room.state.room?.reactions ?? [])
 const reactions = computed(() => Object.entries(props.row.reactions ?? {}).filter(([, ids]) => ids.length))
 
@@ -57,6 +58,17 @@ function closePicker() {
   // The picker's buttons go away with it; hand focus back to the button that opened it.
   pickButton.value?.focus()
 }
+
+// The picker floats outside the row, so leaving the row with the mouse must not close it:
+// it closes on a pick, Escape, focus moving away, or a press anywhere outside this message.
+function onOutsidePress(event: PointerEvent) {
+  if (!root.value?.contains(event.target as Node)) picking.value = false
+}
+watch(picking, (open) => {
+  if (open) document.addEventListener('pointerdown', onOutsidePress, true)
+  else document.removeEventListener('pointerdown', onOutsidePress, true)
+})
+onBeforeUnmount(() => document.removeEventListener('pointerdown', onOutsidePress, true))
 
 function react(emoji: string) {
   closePicker()
@@ -119,6 +131,7 @@ onBeforeUnmount(() => {
 
 <template>
   <article
+    ref="root"
     :id="row.id === null ? undefined : `message-${row.id}`"
     class="message-row"
     :class="[`pos-${position}`, {
@@ -139,7 +152,6 @@ onBeforeUnmount(() => {
     @contextmenu="showActions && $event.preventDefault()"
     @focusout="onFocusOut"
     @keydown="onKeydown"
-    @mouseleave="picking = false"
   >
     <div v-if="!own" class="avatar-slot">
       <MemberAvatar v-if="leads" :member="author" />
