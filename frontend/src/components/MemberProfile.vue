@@ -74,7 +74,7 @@ watch(() => [isAgent.value, props.room.state.loaded, stats.value] as const, ([ag
           <button class="run-toggle" :aria-expanded="opened === run.id" @click="opened = opened === run.id ? null : run.id">
             <span class="run-status">{{ RUN_STATUS[run.status] ?? run.status }}</span>
             <span class="run-meta">
-              {{ ago(run.started_at) }} · {{ run.trigger === 'human' ? '有人叫' : 'AI 叫' }}<template v-if="duration(run.started_at, run.finished_at)"> · {{ duration(run.started_at, run.finished_at) }}</template><template v-if="run.cost_usd"> · {{ money(run.cost_usd) }}</template>
+              {{ ago(run.started_at) }} · {{ run.trigger === 'human' ? '有人叫' : run.trigger === 'self' ? '自己醒' : 'AI 叫' }}<template v-if="duration(run.started_at, run.finished_at)"> · {{ duration(run.started_at, run.finished_at) }}</template><template v-if="run.cost_usd"> · {{ money(run.cost_usd) }}</template>
             </span>
             <span v-if="run.error" class="run-reason" :title="run.error">{{ run.error }}</span>
           </button>
