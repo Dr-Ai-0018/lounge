@@ -23,7 +23,7 @@ from asyncio import sleep
 from collections.abc import Coroutine
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
-from random import uniform
+from random import Random, uniform
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -85,6 +85,7 @@ class _ActiveRun:
     quiet: bool
     woke_at: datetime
     morning_day: date | None = None
+    rest_notice: str | None = None
     trace: RunTrace = field(default_factory=RunTrace)
     sending: bool = False
     interruption: str | None = None
@@ -127,6 +128,8 @@ class WakeEngine:
         hub: Hub,
         chat: ChatService,
         adapters: dict[str, Adapter] | None = None,
+        *,
+        keepalive_rng: Random | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -141,6 +144,7 @@ class WakeEngine:
         self._memory = SessionMemory(config, store)
         self._session_locks = {agent.id: asyncio.Lock() for agent in config.agents}
         self._keepalives: dict[str, asyncio.Task[None]] = {}
+        self._keepalive_rng = keepalive_rng if keepalive_rng is not None else Random()
         self._refreshing: set[str] = set()
         self._bedtime_tasks: dict[str, tuple[date, asyncio.Task[None]]] = {}
         self._consolidations: set[asyncio.Task[str]] = set()
@@ -221,9 +225,6 @@ class WakeEngine:
         if new_session and not isinstance(self.adapters.get(agent_id), SessionAdapter):
             raise AdapterError("this adapter does not support sessions")
         async with self._schedule_lock:
-            await self._prepare_schedules(self._now())
-            if not self._online(agent_id, self._now()):
-                raise AdapterError("this member is resting")
             await self.store.set_state(ROUND_KEY, "1")
             self._schedule(agent_id, MANUAL, new_session=new_session)
 
@@ -430,18 +431,27 @@ class WakeEngine:
 
     def _schedule_keepalive(self, agent: MemberConfig) -> None:
         adapter = self.adapters[agent.id]
-        minutes = agent.rhythm.keepalive_minutes
-        if not self._closing and minutes is not None and isinstance(adapter, ClaudeCliAdapter):
+        if (
+            not self._closing
+            and agent.rhythm.keepalive_minutes is not None
+            and isinstance(adapter, ClaudeCliAdapter)
+            and self._online(agent.id, self._now())
+        ):
             self._keepalives[agent.id] = asyncio.create_task(
-                self._keepalive(agent, adapter, minutes), name=f"keepalive:{agent.id}"
+                self._keepalive(agent, adapter), name=f"keepalive:{agent.id}"
             )
 
-    async def _keepalive(
-        self, agent: MemberConfig, adapter: ClaudeCliAdapter, minutes: int
-    ) -> None:
+    async def _keepalive(self, agent: MemberConfig, adapter: ClaudeCliAdapter) -> None:
+        rhythm = agent.rhythm
+        assert rhythm.keepalive_minutes is not None
         try:
-            for _ in range(agent.rhythm.keepalive_max):
-                await sleep(minutes * 60)
+            for _ in range(rhythm.keepalive_max):
+                if not self._online(agent.id, self._now()):
+                    return
+                interval = rhythm.keepalive_minutes
+                if self._keepalive_rng.random() < rhythm.keepalive_early_chance:
+                    interval = rhythm.keepalive_early_minutes
+                await sleep(self._keepalive_rng.randint(*interval) * 60)
                 async with self._session_locks[agent.id]:
                     async with self._schedule_lock:
                         now = self._now()
@@ -574,16 +584,17 @@ class WakeEngine:
                 pending.delay.result()
             queued = pending.trigger
             await self._prepare_schedules(self._now())
-            if not self._online(agent.id, self._now()):
-                if queued != MANUAL:
-                    await self._defer(agent.id, queued)
+            now = self._now()
+            online = self._online(agent.id, now)
+            if not online and queued != MANUAL:
+                await self._defer(agent.id, queued)
                 return
             deferred_key = f"deferred:{agent.id}" if agent.id in self._schedules else None
             deferred = await self.store.get_state(deferred_key) if deferred_key else None
             if queued == AGENT and deferred == HUMAN:
                 queued = HUMAN
             revisit = queued == MANUAL and agent.rhythm.session != "daily"
-            morning = await self._first_morning(agent.id, self._now())
+            morning = await self._first_morning(agent.id, now) if online else None
             batch = await self._batch(agent, manual=revisit, morning=morning)
             if not batch.messages and queued != MANUAL:
                 if deferred and deferred_key:
@@ -603,19 +614,32 @@ class WakeEngine:
             elif deferred == HUMAN:
                 await self.store.set_state(ROUND_KEY, "1")
             woke_at = self._now()
-            if agent.id in self._jittered and not self._online(agent.id, woke_at):
-                if queued != MANUAL:
-                    await self._defer(agent.id, queued)
+            during_rest = not self._online(agent.id, woke_at)
+            rest_notice = None
+            if queued == MANUAL:
+                if during_rest:
+                    morning = None
+                    resting = "睡觉" if self._asleep_at(agent.id, woke_at) is not None else "休息"
+                    rest_notice = f"我正在{resting}，被{self.config.human.display_name}叫醒了。"
+                elif not online:
+                    morning = await self._first_morning(agent.id, woke_at)
+                    if morning is not None:
+                        batch = await self._batch(agent, manual=revisit, morning=morning)
+            elif agent.id in self._jittered and during_rest:
+                await self._defer(agent.id, queued)
                 return
-            run_id = await self.store.start_run(agent.id, trigger, day)
+            run_id = await self.store.start_run(
+                agent.id, trigger, day, during_rest=rest_notice is not None
+            )
             if keepalive := self._keepalives.pop(agent.id, None):
                 keepalive.cancel()
-            if deferred and deferred_key:
+            if deferred and deferred_key and rest_notice is None:
                 await self.store.set_state(deferred_key, "")
             self._active[agent.id] = _ActiveRun(
                 quiet=self._quiet,
                 woke_at=woke_at,
                 morning_day=morning.day if morning else None,
+                rest_notice=rest_notice,
                 new_session=pending.new_session,
                 day=day,
             )
@@ -623,7 +647,8 @@ class WakeEngine:
         try:
             await self._run(agent, run_id, trigger, batch, turns_left)
         finally:
-            self._schedule_keepalive(agent)
+            if rest_notice is None:
+                self._schedule_keepalive(agent)
 
     async def _first_morning(self, agent_id: str, now: datetime) -> Morning | None:
         if schedule := self._jittered.get(agent_id):
@@ -675,7 +700,9 @@ class WakeEngine:
             jittered = self._jittered.get(agent.id)
             can_sleep = schedule is not None and schedule.can_sleep(woke_at)
             drowsy = jittered is not None and jittered.drowsy(woke_at)
-            if can_sleep or drowsy:
+            if run.rest_notice is not None:
+                prompt = f"{run.rest_notice}\n\n{prompt}"
+            elif can_sleep or drowsy:
                 clock = f"现在 {woke_at:%H:%M}"
                 clock += f"，想睡了可以带 {SLEEP_MARKER}。" if can_sleep else "。"
                 if drowsy:
@@ -698,8 +725,12 @@ class WakeEngine:
             seen = batch.through
             draft = await self._resolve_look(agent, run_id, final.text, prompt, seen, deadline)
             text = draft
-            incoming = await self._unread(agent.id, batch.through or 0)
-            if incoming.messages and self._asleep_at(agent.id, self._now()) is None:
+            incoming = (
+                await self._unread(agent.id, batch.through or 0)
+                if run.rest_notice is None
+                else None
+            )
+            if incoming and incoming.messages and self._asleep_at(agent.id, self._now()) is None:
                 run.check_interruption()
                 notice = self._record_skim(run, "recheck", incoming)
                 reviewed = await self.store.with_reply_previews(incoming.messages)
@@ -724,7 +755,7 @@ class WakeEngine:
         except asyncio.CancelledError:
             if run.interruption == "stopped":
                 status = "stopped"
-                if seen is None:
+                if seen is None and run.rest_notice is None:
                     seen = batch.through
             else:
                 status, error = "interrupted", run.interruption or "lounge shut down"
@@ -772,7 +803,9 @@ class WakeEngine:
             return None
         stored = await self.store.agent_session(agent.id)
         previous = stored[0] if stored else getattr(agent.adapter, "session_id", None)
-        if agent.rhythm.session == "daily":
+        if run.rest_notice is not None:
+            run.new_session |= previous is None and agent.rhythm.session != "persistent"
+        elif agent.rhythm.session == "daily":
             dated = await self.store.dated_agent_session(agent.id)
             run.new_session |= dated != (previous, run.day)
         elif agent.rhythm.session == "idle":
@@ -833,7 +866,7 @@ class WakeEngine:
             agent.id,
             session_id,
             fallback=previous,
-            day=run.day if agent.rhythm.session == "daily" else None,
+            day=run.day if agent.rhythm.session == "daily" and run.rest_notice is None else None,
             memory_through=memory_through,
             clear_bedtime_rotation=run.bedtime_rotation,
         )
@@ -911,7 +944,12 @@ class WakeEngine:
             run.check_interruption()
             now = self._now()
             schedule = self._schedules.get(agent_id)
-            if schedule and schedule.can_sleep(now) and self._asleep_at(agent_id, now) is None:
+            if (
+                run.rest_notice is None
+                and schedule
+                and schedule.can_sleep(now)
+                and self._asleep_at(agent_id, now) is None
+            ):
                 stamp = now.isoformat()
                 await self.store.set_state(f"asleep:{agent_id}", stamp)
                 self._chosen_bedtimes[agent_id] = now

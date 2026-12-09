@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS wake_runs (
     message_id  INTEGER REFERENCES messages(id),
     cost_usd    REAL,
     error       TEXT,
-    counts_as_turn INTEGER NOT NULL DEFAULT 1
+    counts_as_turn INTEGER NOT NULL DEFAULT 1,
+    during_rest INTEGER NOT NULL DEFAULT 0
 )
 """
 WAKE_RUNS_DAY_INDEX = "CREATE INDEX IF NOT EXISTS wake_runs_day ON wake_runs(day, trigger, status)"
@@ -252,6 +253,10 @@ class Store:
                     db.execute(
                         "ALTER TABLE wake_runs ADD COLUMN counts_as_turn INTEGER NOT NULL DEFAULT 1"
                     )
+                if "during_rest" not in columns:
+                    db.execute(
+                        "ALTER TABLE wake_runs ADD COLUMN during_rest INTEGER NOT NULL DEFAULT 0"
+                    )
                 if "'keepalive'" not in schema or re.search(
                     r"\bCHECK\s*\(\s*status\b", schema, re.IGNORECASE
                 ):
@@ -265,7 +270,8 @@ class Store:
         db.execute(WAKE_RUNS_TABLE.replace("wake_runs", "wake_runs_new", 1))
         db.execute(
             "INSERT INTO wake_runs_new SELECT id, agent_id, trigger, day, started_at,"
-            " finished_at, status, message_id, cost_usd, error, counts_as_turn FROM wake_runs"
+            " finished_at, status, message_id, cost_usd, error, counts_as_turn, during_rest"
+            " FROM wake_runs"
         )
         db.execute("DROP TABLE wake_runs")
         db.execute("ALTER TABLE wake_runs_new RENAME TO wake_runs")
@@ -759,7 +765,8 @@ class Store:
         def op(db: sqlite3.Connection) -> datetime | None:
             row = db.execute(
                 "SELECT finished_at FROM wake_runs WHERE agent_id = ?"
-                " AND status IN ('ok', 'pass') AND (? OR trigger != 'keepalive')"
+                " AND status IN ('ok', 'pass') AND during_rest = 0"
+                " AND (? OR trigger != 'keepalive')"
                 " ORDER BY id DESC LIMIT 1",
                 (agent_id, include_keepalive),
             ).fetchone()
@@ -767,12 +774,15 @@ class Store:
 
         return await self._run(op)
 
-    async def start_run(self, agent_id: str, trigger: str, day: str) -> int:
+    async def start_run(
+        self, agent_id: str, trigger: str, day: str, *, during_rest: bool = False
+    ) -> int:
         def op(db: sqlite3.Connection) -> int:
             cur = db.execute(
-                "INSERT INTO wake_runs (agent_id, trigger, day, started_at, counts_as_turn)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (agent_id, trigger, day, utcnow(), trigger != "keepalive"),
+                "INSERT INTO wake_runs"
+                " (agent_id, trigger, day, started_at, counts_as_turn, during_rest)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (agent_id, trigger, day, utcnow(), trigger != "keepalive", during_rest),
             )
             return int(cur.lastrowid)
 
@@ -797,10 +807,17 @@ class Store:
                 (utcnow(), status, message_id, cost_usd, error, counts_as_turn, run_id),
             )
             if seen_through is not None and row.rowcount:
-                agent_id = db.execute(
-                    "SELECT agent_id FROM wake_runs WHERE id = ?", (run_id,)
-                ).fetchone()[0]
+                agent_id, during_rest = db.execute(
+                    "SELECT agent_id, during_rest FROM wake_runs WHERE id = ?", (run_id,)
+                ).fetchone()
                 _set_cursor(db, agent_id, seen_through)
+                if during_rest:
+                    # Keep anything that arrived after the bell's snapshot deferred.
+                    db.execute(
+                        "UPDATE room_state SET value = '' WHERE key = ?"
+                        " AND NOT EXISTS (SELECT 1 FROM messages WHERE id > ? AND author != ?)",
+                        (f"deferred:{agent_id}", seen_through, agent_id),
+                    )
             if trace is not None and row.rowcount:
                 _save_trace(db, run_id, trace)
                 self._prune_run_traces(db)

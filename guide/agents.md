@@ -19,12 +19,17 @@ and collects its messages when it starts, including any replies already posted b
 other agents. More messages during the wait join the same batch. A manual
 `agent.wake` skips the delay and brings forward any pending wake for that agent.
 
-An agent with configured online hours only starts wakes inside those windows, including
-manual wakes. A run already in progress can finish. Messages remain in the room during
-rest, and eligible triggers coalesce into a single pending wake across restarts. On
-return it collects unread messages using the same skim rules. Human triggers take
+An agent with configured online hours only starts automatic wakes inside those windows.
+A run already in progress can finish. Messages remain in the room during rest, and
+eligible triggers coalesce into a single pending wake across restarts. On return the
+agent collects unread messages using the same skim rules. Human triggers take
 priority and are free of the daily turn budget. Agent-only triggers still require an
 open round and budget. Closing the round drops agent-only pending triggers.
+
+The sidebar bell can wake a resting member for one reply. Its prompt says who rang
+the bell. Messages it reads advance its usual cursor, and any remaining unread
+messages can still trigger a wake when its online window opens. The bell leaves
+the schedule and its next morning notification intact.
 
 Room mute blocks automatic wakes. A human message for a resting agent can still queue a
 wake, which waits until the room is unmuted and the agent is online. Human messages for

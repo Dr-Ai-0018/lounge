@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from random import Random
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -144,10 +145,10 @@ def config_for(tmp_path, *, turns=20, **agent_config):
     )
 
 
-def room(config, store, adapter):
+def room(config, store, adapter, *, keepalive_rng=None):
     hub = Hub()
     chat = ChatService(config, store, hub)
-    engine = WakeEngine(config, store, hub, chat, {"reader": adapter})
+    engine = WakeEngine(config, store, hub, chat, {"reader": adapter}, keepalive_rng=keepalive_rng)
     chat.listeners.append(engine)
     return chat, engine
 
@@ -164,9 +165,36 @@ def test_keepalive_requires_claude(tmp_path, adapter):
         {"type": adapter, "argv": ["true"]} if adapter == "command" else {"type": adapter}
     )
     with pytest.raises(ValidationError, match="keepalive_minutes needs the Claude CLI"):
-        config_for(tmp_path, adapter=adapter_config, rhythm={"keepalive_minutes": 55})
+        config_for(tmp_path, adapter=adapter_config, rhythm={"keepalive_minutes": [45, 58]})
     assert RhythmConfig().keepalive_minutes is None
     assert RhythmConfig().keepalive_max == 3
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("keepalive_minutes", [45, 60]),
+        ("keepalive_minutes", 60),
+        ("keepalive_minutes", [58, 45]),
+        ("keepalive_minutes", [45]),
+        ("keepalive_minutes", [True, 58]),
+        ("keepalive_early_minutes", [0, 45]),
+        ("keepalive_early_minutes", [30, 60]),
+        ("keepalive_early_minutes", [45, 30]),
+        ("keepalive_early_chance", -0.1),
+        ("keepalive_early_chance", 1.1),
+    ],
+)
+def test_keepalive_validates_intervals_and_chance(field, value):
+    with pytest.raises(ValidationError, match=field):
+        RhythmConfig(**{field: value})
+
+
+def test_keepalive_accepts_legacy_scalar_as_normal_interval():
+    rhythm = RhythmConfig(keepalive_minutes=55)
+    assert rhythm.keepalive_minutes == (55, 55)
+    assert rhythm.keepalive_early_minutes == (30, 45)
+    assert rhythm.keepalive_early_chance == 0.2
 
 
 async def test_keepalive_reset_cap_accounting_and_idle_rotation(
@@ -180,7 +208,7 @@ async def test_keepalive_reset_cap_accounting_and_idle_rotation(
         rhythm={
             "session": "idle",
             "idle_rotate_minutes": 60,
-            "keepalive_minutes": 55,
+            "keepalive_minutes": [45, 58],
             "keepalive_max": 2,
         },
         memory={"dir": tmp_path / "memory"},
@@ -193,29 +221,50 @@ async def test_keepalive_reset_cap_accounting_and_idle_rotation(
         Final("[[pass]]", cost_usd=0.01, cost_is_cumulative=True, session_id="fresh"),
         fork_totals=(0.151, 0.152),
     )
+
+    class ScriptedRandom(Random):
+        draws = iter([0.2, 0.19, 0.0, 0.99, 0.2])
+        intervals = iter(
+            [
+                ((45, 58), 58),
+                ((30, 45), 30),
+                ((30, 45), 45),
+                ((45, 58), 45),
+                ((45, 58), 58),
+            ]
+        )
+
+        def random(self):
+            return next(self.draws)
+
+        def randint(self, minimum, maximum):
+            interval, choice = next(self.intervals)
+            assert (minimum, maximum) == interval
+            return choice
+
     with closing(Store(config.server.data_dir, RunLogConfig(retention_runs=20))) as store:
-        chat, engine = room(config, store, adapter)
+        chat, engine = room(config, store, adapter, keepalive_rng=ScriptedRandom())
         events = []
         monkeypatch.setattr(engine.hub, "broadcast", events.append)
         try:
             await chat.post("person", "@Reader 第一次")
             await engine.idle()
-            obsolete = await timers(55 * 60)
+            obsolete = await timers(58 * 60)
             old_task = engine._keepalives["reader"]
 
             clock.advance(minutes=20)
             last_human = await chat.post("person", "@Reader 第二次")
             await engine.idle()
-            first = await timers(55 * 60)
+            first = await timers(30 * 60)
             obsolete.set()
             assert old_task.cancelled()
             assert not adapter.forks
             events.clear()
 
-            clock.advance(minutes=55)
+            clock.advance(minutes=30)
             first.set()
-            second = await timers(55 * 60)
-            clock.advance(minutes=55)
+            second = await timers(45 * 60)
+            clock.advance(minutes=45)
             task = engine._keepalives["reader"]
             second.set()
             await asyncio.wait_for(task, 2)
@@ -246,7 +295,7 @@ async def test_keepalive_reset_cap_accounting_and_idle_rotation(
             clock.advance(minutes=60)
             await chat.post("person", "@Reader 上次续命刚好 60 分钟")
             await engine.idle()
-            await timers(55 * 60)
+            await timers(45 * 60)
             assert adapter.script.calls[-1][1] == "current"
             latest = (await store.recent_runs("reader", 1))[0]
             assert latest["cost_usd"] == 0.05
@@ -273,7 +322,7 @@ async def test_keepalive_stops_at_offline_deadline(tmp_path, clock, timers, monk
     config = config_for(
         tmp_path,
         adapter={"type": "claude_cli", "session_id": "current"},
-        rhythm={"keepalive_minutes": 55},
+        rhythm={"keepalive_minutes": [55, 55], "keepalive_early_chance": 0},
         schedule=schedule,
     )
     adapter = CacheScript(
@@ -284,11 +333,14 @@ async def test_keepalive_stops_at_offline_deadline(tmp_path, clock, timers, monk
         try:
             await chat.post("person", "@Reader 你好")
             await engine.idle()
-            tick = await timers(55 * 60)
-            clock.advance(minutes=55)
-            task = engine._keepalives["reader"]
-            tick.set()
-            await asyncio.wait_for(task, 2)
+            if rest == "chosen":
+                assert "reader" not in engine._keepalives
+            else:
+                tick = await timers(55 * 60)
+                clock.advance(minutes=55)
+                task = engine._keepalives["reader"]
+                tick.set()
+                await asyncio.wait_for(task, 2)
             assert not engine.schedule_view(clock.now)["reader"]["online"]
             assert not adapter.forks
             assert len(await store.recent_runs("reader", 10)) == 1
@@ -633,8 +685,6 @@ async def test_rested_mentions_survive_restart_and_quiet_then_wake_once(tmp_path
             "online": False,
             "next_online_at": "2026-01-06T23:00:00+00:00",
         }
-        with pytest.raises(AdapterError, match="resting"):
-            await engine.wake("reader")
         await chat.post("person", "Kept mention @Reader")
         for index in range(35):
             await chat.post("person", f"Unread {index:02}")
@@ -748,6 +798,149 @@ def test_bedtime_cutoff_in_a_repeated_hour_stays_asleep():
     assert schedule.next_online(repeated).isoformat() == "2026-11-01T08:30:00-05:00"
 
 
+@pytest.mark.parametrize(
+    ("rest_at", "bedtime", "resting", "next_hour"),
+    [
+        ((13, 45), None, "休息", 14),
+        ((3, 0), None, "休息", 8),
+        ((3, 0), ["21:30", "02:30"], "睡觉", 8),
+    ],
+)
+async def test_manual_wake_during_rest_only_consumes_its_batch(
+    tmp_path, clock, rest_at, bedtime, resting, next_hour
+):
+    clock.now = clock.now.replace(hour=rest_at[0], minute=rest_at[1])
+    config = config_for(
+        tmp_path,
+        adapter={"type": "claude_cli", "session_id": "current"},
+        rhythm={"keepalive_minutes": [45, 58]},
+        schedule={"online": ["08:30-13:30", "14:30-22:30"], "bedtime": bedtime},
+    )
+    started = asyncio.Event()
+    respond = asyncio.Event()
+
+    async def reply():
+        started.set()
+        await respond.wait()
+        yield Final("我听到了", session_id="current")
+
+    adapter = CacheScript(config, reply(), Final("[[pass]]", session_id="current"))
+    with closing(Store(config.server.data_dir)) as store:
+        chat, engine = room(config, store, adapter)
+        try:
+            rest_view = engine.schedule_view(clock.now)["reader"]
+            await chat.post("person", "休息时的闲聊")
+            last_seen = await chat.post("person", "休息时点名 @Reader")
+            await engine.idle()
+            assert not adapter.script.calls
+
+            await engine.wake("reader")
+            await asyncio.wait_for(started.wait(), 1)
+            prompt, session = adapter.script.calls[0]
+            assert prompt.startswith(f"我正在{resting}，被Person叫醒了。\n\n")
+            assert "休息时的闲聊" in prompt and "休息时点名" in prompt
+            assert session == "current"
+            assert await store.get_state("deferred:reader") == "human"
+            late = await chat.post("person", "回完再看的消息")
+            respond.set()
+            await engine.idle()
+
+            assert len(adapter.script.calls) == 1
+            assert (await store.messages_after(late.id))[-1].body == "我听到了"
+            assert await store.get_cursor("reader") == last_seen.id
+            assert await store.get_state("deferred:reader") == "human"
+            assert await store.last_successful_wake("reader") is None
+            assert engine.schedule_view(clock.now)["reader"] == rest_view
+            assert "reader" not in engine._keepalives
+
+            clock.now = clock.now.replace(hour=next_hour, minute=30)
+            await engine._release_deferred(clock.now)
+            await engine.idle()
+            assert len(adapter.script.calls) == 2
+            prompt, _ = adapter.script.calls[-1]
+            assert "回完再看的消息" in prompt and "休息时点名" not in prompt
+            assert "被Person叫醒了" not in prompt
+            assert await store.get_cursor("reader") >= late.id
+            assert await store.get_state("deferred:reader") == ""
+        finally:
+            respond.set()
+            await engine.close()
+
+
+@pytest.mark.parametrize("session_mode", ["daily", "idle", "idle_bedtime"])
+async def test_night_bell_preserves_morning_and_rotation(
+    tmp_path, clock, monkeypatch, session_mode
+):
+    monkeypatch.setattr(schedule_jitter, "randbelow", lambda size: size // 2)
+    rhythm = {"session": "daily" if session_mode == "daily" else "idle"}
+    if rhythm["session"] == "idle":
+        rhythm["idle_rotate_minutes"] = 1440 if session_mode == "idle_bedtime" else 60
+    memory = tmp_path / "memory"
+    memory.mkdir()
+    config = config_for(
+        tmp_path,
+        adapter={"type": "codex_cli", "session_id": "original"},
+        rhythm=rhythm,
+        memory={"dir": memory},
+        schedule={
+            "online": ["08:30-13:30", "14:30-00:30"],
+            "bedtime": ["21:30", "02:30"],
+            "wake_jitter_minutes": 20,
+        },
+    )
+    adapter = SessionScript(
+        Final("[[pass]]", session_id="evening"),
+        Final("[[pass]]", session_id="morning"),
+    )
+    with closing(Store(config.server.data_dir)) as store:
+        chat, engine = room(config, store, adapter)
+        try:
+            evening = clock.now
+            await store.set_agent_session(
+                "reader", "evening", fallback="original", day=str(evening.date())
+            )
+            run = await store.start_run("reader", "human", str(evening.date()))
+            await store.finish_run(run, "ok")
+            if session_mode == "idle_bedtime":
+                assert await store.claim_idle_bedtime("reader", str(evening.date()))
+            await store.set_state("asleep:reader", evening.isoformat())
+            clock.advance(hours=10, minutes=29)
+            await engine.load_room_state()
+            seen = await chat.post("person", "半夜那条 @Reader")
+            await engine.wake("reader")
+            await engine.idle()
+
+            prompt, resumed = adapter.calls[0]
+            assert prompt.startswith("我正在睡觉，被Person叫醒了。")
+            assert "半夜那条" in prompt and "刚醒" not in prompt
+            assert resumed == "evening"
+            assert await store.get_state("morning:reader") is None
+            assert await store.get_state("asleep:reader") == evening.isoformat()
+            assert await store.get_cursor("reader") == seen.id
+            assert await store.get_state("deferred:reader") == ""
+            assert await store.last_successful_wake("reader") == evening
+            if session_mode == "idle_bedtime":
+                assert await store.get_state("idle-bedtime-rotate:reader") == "1"
+
+            unseen = await chat.post("person", "起床前那条 @Reader")
+            # This bell is queued before opening but starts after the session lock is free.
+            async with engine._session_locks["reader"]:
+                await engine.wake("reader")
+                await asyncio.sleep(0)
+                clock.advance(minutes=1)
+            await engine.idle()
+            prompt, resumed = adapter.calls[1]
+            assert prompt.startswith("刚醒，夜里攒了 1 条消息。")
+            new_messages = prompt.split("[Lounge] new messages", maxsplit=1)[1]
+            assert "起床前那条" in new_messages and "半夜那条" not in new_messages
+            assert resumed is None
+            assert await store.get_cursor("reader") == unseen.id
+            assert await store.agent_session("reader") == ("morning", "evening")
+            assert await store.get_state("idle-bedtime-rotate:reader") is None
+        finally:
+            await engine.close()
+
+
 @pytest.mark.parametrize("reply", ["晚安。 [[sleep]]", "[[sleep]]"])
 async def test_chosen_bedtime_survives_restart_and_skims_at_wake(tmp_path, clock, reply):
     config = config_for(
@@ -782,19 +975,21 @@ async def test_chosen_bedtime_survives_restart_and_skims_at_wake(tmp_path, clock
         chat, engine = room(config, store, adapter)
         await engine.load_room_state()
         assert engine.schedule_view(clock.now)["reader"] == asleep
-        with pytest.raises(AdapterError, match="resting"):
-            await engine.wake("reader")
+        await engine.wake("reader")
+        await engine.idle()
+        assert adapter.prompts[-1].startswith("我正在睡觉，被Person叫醒了。")
+        assert engine.schedule_view(clock.now)["reader"] == asleep
         await chat.post("person", "Kept mention @Reader")
         for index in range(32):
             await chat.post("person", f"Overnight {index:02}")
         await engine.idle()
-        assert len(adapter.prompts) == 1
+        assert len(adapter.prompts) == 2
 
         clock.advance(hours=7, minutes=30)
         await engine._release_deferred(clock.now)
         await engine.idle()
-        assert len(adapter.prompts) == 2
-        prompt = adapter.prompts[1]
+        assert len(adapter.prompts) == 3
+        prompt = adapter.prompts[-1]
         assert (
             "Kept mention" in prompt and "Overnight 31" in prompt and "Overnight 00" not in prompt
         )
@@ -1015,8 +1210,7 @@ async def test_jitter_survives_restart_and_counts_only_the_night_in_the_first_wa
             assert engine.schedule_view(clock.now)["reader"] == asleep
             monkeypatch.setattr(schedule_jitter, "randbelow", lambda size: size // 2)
             clock.advance(hours=9, minutes=19)
-            with pytest.raises(AdapterError, match="resting"):
-                await engine.wake("reader")
+            assert not engine.schedule_view(clock.now)["reader"]["online"]
             clock.advance(minutes=1)
             await store.add_message("person", "Morning already")
             await engine._release_deferred(clock.now)

@@ -151,12 +151,30 @@ class MemoryConfig(_Strict):
     budget_tokens: int = Field(1700, ge=1, strict=True)
 
 
+_KeepaliveMinute = Annotated[int, Field(gt=0, lt=60, strict=True)]
+_KeepaliveRange = tuple[_KeepaliveMinute, _KeepaliveMinute]
+
+
 class RhythmConfig(_Strict):
     session: Literal["persistent", "daily", "idle"] = "persistent"
     idle_rotate_minutes: int | None = Field(None, gt=0, strict=True)
-    keepalive_minutes: int | None = Field(None, gt=0, strict=True)
+    keepalive_minutes: _KeepaliveRange | None = None
+    keepalive_early_minutes: _KeepaliveRange = (30, 45)
+    keepalive_early_chance: float = Field(0.2, ge=0, le=1, strict=True)
     keepalive_max: int = Field(3, gt=0, strict=True)
     consolidate: bool = False
+
+    @field_validator("keepalive_minutes", mode="before")
+    @classmethod
+    def _legacy_keepalive_minutes(cls, value: object) -> object:
+        return (value, value) if type(value) is int else value
+
+    @field_validator("keepalive_minutes", "keepalive_early_minutes")
+    @classmethod
+    def _ordered_keepalive_minutes(cls, value: _KeepaliveRange | None) -> _KeepaliveRange | None:
+        if value is not None and value[0] > value[1]:
+            raise ValueError("minimum keepalive interval must be at most the maximum")
+        return value
 
     @model_validator(mode="after")
     def _idle_threshold(self) -> RhythmConfig:

@@ -214,7 +214,10 @@ def test_legacy_database_upgrade_preserves_history_and_turns(tmp_path, has_count
 def test_keepalive_migration_preserves_existing_traces_and_run_ids(tmp_path):
     db = sqlite3.connect(tmp_path / "lounge.db")
     try:
-        db.executescript(SCHEMA.replace(", 'keepalive'", "") + RUN_LOG_SCHEMA)
+        old_schema = SCHEMA.replace(", 'keepalive'", "").replace(
+            ",\n    during_rest INTEGER NOT NULL DEFAULT 0", ""
+        )
+        db.executescript(old_schema + RUN_LOG_SCHEMA)
         db.execute(
             "INSERT INTO wake_runs (agent_id, trigger, day, started_at, status)"
             " VALUES ('a', 'human', '2026-12-05', '2026-12-05', 'ok')"

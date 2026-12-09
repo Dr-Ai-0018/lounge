@@ -142,7 +142,7 @@ Use this map for wake availability and `presence` for connected clients.
 | `history.before` | `before_id` | fetch the page of messages older than `before_id` |
 | `reaction.toggle` | `message_id`, `emoji` | add your reaction, or remove it if you already reacted with that emoji. `emoji` must be in `room.reactions` |
 | `agent.stop` | `member_id` | stop the current run and drop queued and resting wake requests. Unsent text is discarded with `reason: "stopped"`. Messages the agent was shown count as seen. An agent-triggered run counts against the budget if it already posted a bubble |
-| `agent.wake` | `member_id` | wake an online agent once, even in quiet mode, using its unseen messages or recent context. Coalesces with a queued wake and bypasses the daily budget. A resting agent returns `rejected` |
+| `agent.wake` | `member_id` | wake an agent once, even during rest or in quiet mode, using its unseen messages or recent context. Coalesces with a queued wake and bypasses the daily budget. A resting agent gets a short notification and stays on its schedule |
 | `room.quiet` | `quiet` (bool) | mute or unmute the room. Muting drops ordinary queued wakes and cancels unsent bubbles in replies already being delivered. Agents still generating may finish quietly. Unmuting releases eligible wake requests saved during rest. Persists across restarts |
 | `runs.list` | `member_id` | fetch that agent's 10 most recent finished runs |
 

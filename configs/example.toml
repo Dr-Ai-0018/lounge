@@ -41,6 +41,11 @@ session_id = "00000000-0000-0000-0000-000000000000"
 max_budget_usd = 0.50       # optional per wake-up cap; omit for none
 timeout_seconds = 300
 
+# [members.rhythm]
+# keepalive_minutes = [45, 58]
+# keepalive_early_minutes = [30, 45]
+# keepalive_early_chance = 0.2
+
 [[members]]
 id = "rowan"
 display_name = "Rowan"

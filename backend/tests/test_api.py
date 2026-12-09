@@ -1,3 +1,4 @@
+import sys
 from datetime import UTC, datetime
 
 import pytest
@@ -91,11 +92,20 @@ def test_snapshot_and_message_fanout(client):
             assert ev["message"]["meta"] == {"mentions": ["willow"]}
 
 
-def test_resting_status_and_manual_wake_rejection(tmp_path, monkeypatch):
+def test_resting_member_can_be_woken_over_websocket(tmp_path, monkeypatch):
     monkeypatch.delenv("LOUNGE_TOKEN", raising=False)
     monkeypatch.setattr(WakeEngine, "_now", lambda engine: datetime(2026, 1, 6, 22, 0, tzinfo=UTC))
     data = make_config(tmp_path).model_dump()
     data["members"][1]["schedule"] = {"online": ["23:00-01:00"]}
+    script = (
+        "import sys\n"
+        "assert sys.stdin.read().splitlines()[0] == '我正在休息，被Alex叫醒了。'\n"
+        "print('听见铃声了')"
+    )
+    data["members"][1]["adapter"] = {
+        "type": "command",
+        "argv": [sys.executable, "-c", script],
+    }
     with (
         TestClient(create_app(LoungeConfig.model_validate(data))) as client,
         client.websocket_connect("/ws") as ws,
@@ -106,9 +116,13 @@ def test_resting_status_and_manual_wake_rejection(tmp_path, monkeypatch):
             "next_online_at": "2026-01-06T23:00:00+00:00",
         }
         ws.send_json({"type": "agent.wake", "member_id": "willow"})
-        assert recv_until(ws, "error")["code"] == "rejected"
+        event = recv_until(ws, "message.created")
+        assert event["message"]["author"] == "willow"
+        assert event["message"]["body"] == "听见铃声了"
+        assert recv_until(ws, "agent.stats")["stats"]["last_run"]["status"] == "ok"
         ws.send_json({"type": "runs.list", "member_id": "willow"})
-        assert recv_until(ws, "runs")["runs"] == []
+        (run,) = recv_until(ws, "runs")["runs"]
+        assert run["trigger"] == "human"
 
 
 def test_typing_broadcast(client):
