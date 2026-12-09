@@ -15,21 +15,23 @@
   justify-content: space-between;
   gap: var(--space-3);
   margin: 0 6px 8px;
-  padding: 6px 6px 6px 12px;
-  border-left: 2px solid var(--accent-strong);
-  border-radius: 2px;
+  padding: 0 0 0 4px;
   background: transparent;
   font-size: 13px;
   line-height: 1.45;
 }
 
 .reply-preview > div {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
   min-width: 0;
 }
 
 .reply-preview strong {
-  color: var(--accent);
-  font-weight: 600;
+  flex: none;
+  color: var(--text);
+  font-weight: 500;
 }
 
 .reply-preview p {

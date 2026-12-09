@@ -113,17 +113,29 @@ onMounted(async () => {
 }
 
 .trace-steps li {
-  padding-left: 10px;
-  border-left: 2px solid var(--line);
+  position: relative;
+  padding-left: 14px;
 }
 
-.trace-steps li.step-error,
-.trace-steps li.step-timeout {
-  border-left-color: var(--danger);
+/* A small status dot, not a coloured rail. */
+.trace-steps li::before {
+  content: "";
+  position: absolute;
+  top: 0.55em;
+  left: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--line);
 }
 
-.trace-steps li.step-running {
-  border-left-color: var(--lamp);
+.trace-steps li.step-error::before,
+.trace-steps li.step-timeout::before {
+  background: var(--danger);
+}
+
+.trace-steps li.step-running::before {
+  background: var(--lamp);
 }
 
 .trace-head {
