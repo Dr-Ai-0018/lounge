@@ -8,13 +8,9 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request, Response
 
 from .auth_http import require_room_origin
-from .avatars import (
-    MAX_IMAGE_BYTES,
-    Avatars,
-    image_extension,
-    validate_avatar_emoji,
-)
+from .avatars import MAX_IMAGE_BYTES, image_extension, validate_avatar_emoji
 from .config import LoungeConfig, MemberConfig
+from .members import Members
 
 MAX_EMOJI_BODY_BYTES = 1024
 
@@ -51,25 +47,25 @@ def mount_avatars(app: FastAPI, config: LoungeConfig) -> None:
     @app.put("/api/members/{member_id}/avatar")
     async def put_avatar(member_id: str, request: Request) -> dict[str, Any]:
         member = writable_member(request, member_id)
-        avatars: Avatars = app.state.avatars
+        members: Members = app.state.engine.members
         body = await _read_upload(request)
         if extension := image_extension(body):
-            return await avatars.update_image(member, body, extension)
+            return await members.update_image(member, body, extension)
         content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         if content_type == "application/json":
-            return await avatars.update(member, _read_emoji(body))
+            return await members.update(member, _read_emoji(body))
         raise HTTPException(415, "avatar image must be PNG, JPEG, WebP or GIF")
 
     @app.delete("/api/members/{member_id}/avatar")
     async def delete_avatar(member_id: str, request: Request) -> dict[str, Any]:
         member = writable_member(request, member_id)
-        avatars: Avatars = app.state.avatars
-        return await avatars.update(member, None)
+        members: Members = app.state.engine.members
+        return await members.update(member, None)
 
     @app.get("/avatars/{filename}")
     async def get_avatar(filename: str) -> Response:
-        avatars: Avatars = app.state.avatars
-        image = await avatars.read_image(filename)
+        members: Members = app.state.engine.members
+        image = await members.read_image(filename)
         if image is None:
             raise HTTPException(404, "unknown avatar")
         data, media_type = image

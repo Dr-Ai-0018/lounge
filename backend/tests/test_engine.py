@@ -853,6 +853,47 @@ async def test_reaction_only_reply_is_quiet_and_uses_no_turn(tmp_path):
     store.close()
 
 
+async def test_status_only_reply_is_quiet_and_uses_no_turn(tmp_path):
+    willow = Scripted(always("[[status:看书]]"), chunks=20)
+    rowan = Scripted(always("[[pass]]"))
+    _, store, chat, engine, rec = make(tmp_path, {"willow": willow, "rowan": rowan})
+    try:
+        await chat.post("rowan", "hi @willow")
+        await engine.idle()
+        (event,) = rec.of("member.updated")
+        assert event["member"]["status"]["text"] == "看书"
+        assert [e["members"] for e in rec.of("activity")] == [{"willow": "thinking"}, {}]
+        assert await bodies(store) == [("rowan", "hi @willow")]
+        assert await store.agent_turns_on(engine._today()) == 0
+        assert rowan.prompts == []
+        await engine.wake("willow")
+        await engine.idle()
+        assert rec.of("member.updated") == [event]
+        assert "我现在的状态：「看书」。" in willow.prompts[-1]
+    finally:
+        await engine.close()
+        store.close()
+
+
+@pytest.mark.parametrize(("decision", "status"), [("[[send]]", "原稿"), ("[[pass]]", None)])
+async def test_only_the_accepted_draft_can_set_status(tmp_path, decision, status):
+    gate = asyncio.Event()
+    willow = Scripted(lambda prompt, n: ("[[status:原稿]]", decision)[n - 1], gate=gate)
+    _, store, chat, engine, rec = make(tmp_path, {"willow": willow})
+    try:
+        await chat.post("alex", "first @willow")
+        await asyncio.wait_for(willow.started.wait(), 1)
+        await chat.post("alex", "second @willow")
+        assert rec.of("member.updated") == []
+        gate.set()
+        await engine.idle()
+        assert engine.members.status_text("willow") == status
+        assert len(rec.of("member.updated")) == (0 if status is None else 1)
+    finally:
+        await engine.close()
+        store.close()
+
+
 async def test_agent_reactions_never_toggle_off_and_invalid_reactions_are_ignored(tmp_path):
     willow = Scripted(always("[[react:#1 😂]][[react:#999 ☕]][[react:💥]]"), chunks=30)
     config, store, chat, engine, rec = make(tmp_path, {"willow": willow})

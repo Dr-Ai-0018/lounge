@@ -18,7 +18,9 @@ from .base import AdapterError, AdapterEvent, CliEvent, Delta, Final, dollar_amo
 from .subprocess_util import Process
 
 
-def build_argv(config: ClaudeCliConfig, session_id: str, *, new: bool) -> list[str]:
+def build_argv(
+    config: ClaudeCliConfig, session_id: str, *, new: bool, fork: bool = False
+) -> list[str]:
     argv = [
         config.executable,
         "-p",
@@ -33,7 +35,10 @@ def build_argv(config: ClaudeCliConfig, session_id: str, *, new: bool) -> list[s
         argv += ["--max-budget-usd", f"{config.max_budget_usd:g}"]
     if not config.allow_tools:
         argv += ["--tools", "", "--strict-mcp-config"]
-    return argv + config.extra_args
+    argv += config.extra_args
+    if fork:
+        argv += ["--fork-session", "--no-session-persistence"]
+    return argv
 
 
 def text_delta(event: dict[str, Any]) -> str | None:
@@ -54,11 +59,19 @@ class ClaudeCliAdapter:
     def run(self, prompt: str) -> AsyncIterator[AdapterEvent]:
         return self.run_session(prompt, self.config.session_id)
 
-    async def run_session(self, prompt: str, session_id: str | None) -> AsyncIterator[AdapterEvent]:
+    def run_session(self, prompt: str, session_id: str | None) -> AsyncIterator[AdapterEvent]:
+        return self._run(prompt, session_id)
+
+    def run_keepalive(self, prompt: str, session_id: str) -> AsyncIterator[AdapterEvent]:
+        return self._run(prompt, session_id, fork=True)
+
+    async def _run(
+        self, prompt: str, session_id: str | None, *, fork: bool = False
+    ) -> AsyncIterator[AdapterEvent]:
         new = session_id is None
         requested_id = str(uuid4()) if new else session_id
         assert requested_id is not None
-        argv = build_argv(self.config, requested_id, new=new)
+        argv = build_argv(self.config, requested_id, new=new, fork=fork)
         result: dict[str, Any] | None = None
         cwd = str(self.config.cwd) if self.config.cwd else None
         try:
@@ -104,6 +117,10 @@ class ClaudeCliAdapter:
         if not isinstance(text, str):
             raise AdapterError("claude result has no text")
         reported_id = result.get("session_id")
+        if fork and (
+            not isinstance(reported_id, str) or not reported_id or reported_id == requested_id
+        ):
+            raise AdapterError("claude did not confirm an independent fork session")
         if new and not text.strip():
             raise AdapterError("claude returned an empty first reply")
         if new and reported_id != requested_id:

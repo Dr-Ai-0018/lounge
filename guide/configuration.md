@@ -99,6 +99,15 @@ when there is no previous successful wake. `session = "daily"` with a memory
 directory still opens a session on the first wake of each local calendar day. The
 previous ID is kept after a successful switch.
 
+Claude members can set `keepalive_minutes = [45, 58]` to refresh the current
+session cache between wakes. Each wait is drawn uniformly in whole minutes from
+that inclusive range, with probability `keepalive_early_chance` (default `0.2`)
+of using `keepalive_early_minutes` (default `[30, 45]`) instead. Both ranges
+must be ordered and use values from 1 to 59. A single integer is also accepted
+as a normal range with equal endpoints. Omit `keepalive_minutes` to disable
+cache refreshes. `keepalive_max` defaults to 3 refreshes between wakes. Refreshes
+only run during online hours.
+
 `consolidate` defaults to `false` and requires a CLI session adapter with `idle` or
 `daily` rotation. For idle rotation it enables memory consolidation as part of the
 new session's first wake. Both modes support manual consolidation. See

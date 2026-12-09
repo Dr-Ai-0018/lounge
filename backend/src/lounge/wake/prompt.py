@@ -22,10 +22,14 @@ SLEEP_MARKER = "[[sleep]]"
 REACT_PREFIX = "[[react:"
 LOOK_PREFIX = "[[look:"
 REPLY_PREFIX = "[[reply:"
+STATUS_PREFIX = "[[status:"
+MAX_STATUS_CHARS = 20
 MAX_MARKER_CHARS = 40
 REACT_PATTERN = re.compile(r"\[\[react:(.*?)\]\]", re.DOTALL)
 LOOK_PATTERN = re.compile(r"\[\[look:(.*?)\]\]", re.DOTALL)
 REPLY_PATTERN = re.compile(r"\[\[reply:(.*?)\]\]", re.DOTALL)
+STATUS_PATTERN = re.compile(r"\[\[status:(.*?)\]\]", re.DOTALL)
+LOOK_OR_STATUS_PATTERN = re.compile(f"{LOOK_PATTERN.pattern}|{STATUS_PATTERN.pattern}", re.DOTALL)
 
 
 def _name(config: LoungeConfig, member_id: str) -> str:
@@ -66,6 +70,7 @@ def build_prompt(
     skim_notice: str | None = None,
     continuing: bool = False,
     first_context: str | None = None,
+    status: str | None = None,
 ) -> str:
     """A wake-up reads like a phone notification, not a role brief: what happened, who is
     here, the agent's own words about itself, and a short note on how the room works."""
@@ -100,6 +105,11 @@ def build_prompt(
     if first_context is not None:
         lines.extend((f"Here with you: {others}.", rules))
     lines.append("[[reply:#42]] quotes message #42 if it's listed in this wake.")
+    current_status = f"「{status}」" if status else "未设置"
+    notice = f"我现在的状态：{current_status}。"
+    if not continuing:
+        notice += f" [[status:…]] 可以更新（最多 {MAX_STATUS_CHARS} 字），[[status:]] 可以清空。"
+    lines.append(notice)
     if agent_turns_left is not None:
         lines.append(f"Back-and-forth left today without a human: {agent_turns_left}.")
     lines += [""]
@@ -215,20 +225,39 @@ def build_look_prompt(config: LoungeConfig, target: int, history: list[Message],
 
 def _parse_target(text: str, pattern: re.Pattern[str]) -> tuple[str, int | None]:
     target = None
-    for match in pattern.finditer(text):
+
+    def collect(match: re.Match[str]) -> str:
+        nonlocal target
         payload = match[1]
-        if re.fullmatch(r"#[0-9]{1,19}", payload) and 0 < int(payload[1:]) < 2**63:
-            target = int(payload[1:])
-            break
-    return pattern.sub("", text).strip(), target
+        if payload is None:
+            return match[0]
+        if target is None and re.fullmatch(r"#[0-9]{1,19}", payload):
+            candidate = int(payload[1:])
+            if 0 < candidate < 2**63:
+                target = candidate
+        return ""
+
+    return pattern.sub(collect, text).strip(), target
 
 
 def parse_look(text: str) -> tuple[str, int | None]:
-    return _parse_target(text, LOOK_PATTERN)
+    return _parse_target(text, LOOK_OR_STATUS_PATTERN)
 
 
 def parse_reply_target(text: str) -> tuple[str, int | None]:
     return _parse_target(text, REPLY_PATTERN)
+
+
+def parse_status(text: str) -> tuple[str, str | None]:
+    """Strip status markers and take the last update, including an explicit clear."""
+    status = None
+
+    def collect(match: re.Match[str]) -> str:
+        nonlocal status
+        status = " ".join(match[1].split())[:MAX_STATUS_CHARS].rstrip()
+        return ""
+
+    return STATUS_PATTERN.sub(collect, text).strip(), status
 
 
 def parse_reply(text: str) -> tuple[str, bool]:
@@ -269,6 +298,7 @@ class MarkerFilter:
 
     def __init__(self) -> None:
         self._held = ""
+        self._in_status = False
 
     def feed(self, text: str) -> str:
         buf = self._held + text
@@ -276,12 +306,24 @@ class MarkerFilter:
         visible: list[str] = []
         pos = 0
         while pos < len(buf):
+            if self._in_status:
+                end = buf.find("]]", pos)
+                if end < 0:
+                    self._held = "]" if buf.endswith("]") else ""
+                    break
+                self._in_status = False
+                pos = end + 2
+                continue
             start = buf.find("[", pos)
             if start < 0:
                 visible.append(buf[pos:])
                 break
             visible.append(buf[pos:start])
             tail = buf[start : start + MAX_MARKER_CHARS]
+            if tail.startswith(STATUS_PREFIX):
+                self._in_status = True
+                pos = start + len(STATUS_PREFIX)
+                continue
             marker = next((m for m in self.MARKERS if tail.startswith(m)), None)
             if marker:
                 pos = start + len(marker)
@@ -293,7 +335,7 @@ class MarkerFilter:
                 pos = start + control.end()
                 continue
             prefixes = (REACT_PREFIX, LOOK_PREFIX, REPLY_PREFIX)
-            possible = any(m.startswith(tail) for m in (*self.MARKERS, *prefixes))
+            possible = any(m.startswith(tail) for m in (*self.MARKERS, *prefixes, STATUS_PREFIX))
             if possible or (tail.startswith(prefixes) and len(tail) < MAX_MARKER_CHARS):
                 self._held = tail
                 break

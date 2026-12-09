@@ -110,3 +110,14 @@ class DailySchedule:
             if self.online(local, chosen_at):
                 return local
             minute += timedelta(minutes=1)
+
+    def next_rest(self, now: datetime) -> datetime | None:
+        """Return the end of the current online period, using the usual bedtime."""
+        # Check real minutes as in next_online. Two days cover a daily cycle
+        # across a clock change and bound the search for a continuously online member.
+        minute = now.astimezone(UTC).replace(second=0, microsecond=0)
+        for offset in range(1, 2 * MINUTES_PER_DAY + 1):
+            local = (minute + timedelta(minutes=offset)).astimezone(now.tzinfo)
+            if not self.online(local):
+                return local
+        return None
