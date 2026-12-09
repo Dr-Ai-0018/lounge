@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from .config import SKIM_RECENT_MESSAGES, RunLogConfig
+from .wake.initiative import MAX_PENDING_LATER, Initiative, Later, Reminder
+from .wake.schedule import Morning
 
 T = TypeVar("T")
 
@@ -26,7 +28,7 @@ WAKE_RUNS_TABLE = """
 CREATE TABLE IF NOT EXISTS wake_runs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     agent_id    TEXT NOT NULL,
-    trigger     TEXT NOT NULL CHECK (trigger IN ('human', 'agent', 'keepalive')),
+    trigger     TEXT NOT NULL CHECK (trigger IN ('human', 'agent', 'keepalive', 'self')),
     day         TEXT NOT NULL,
     started_at  TEXT NOT NULL,
     finished_at TEXT,
@@ -72,6 +74,13 @@ CREATE INDEX IF NOT EXISTS wake_runs_agent ON wake_runs(agent_id, id);
 CREATE TABLE IF NOT EXISTS room_state (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS later_reminders (
+    id           INTEGER PRIMARY KEY,
+    agent_id     TEXT NOT NULL,
+    due_at       TEXT NOT NULL,
+    morning_only INTEGER NOT NULL,
+    topic        TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS auth_credentials (
     id            INTEGER PRIMARY KEY CHECK (id = 1),
@@ -257,7 +266,7 @@ class Store:
                     db.execute(
                         "ALTER TABLE wake_runs ADD COLUMN during_rest INTEGER NOT NULL DEFAULT 0"
                     )
-                if "'keepalive'" not in schema or re.search(
+                if "'self'" not in schema or re.search(
                     r"\bCHECK\s*\(\s*status\b", schema, re.IGNORECASE
                 ):
                     self._replace_wake_runs(db)
@@ -775,7 +784,13 @@ class Store:
         return await self._run(op)
 
     async def start_run(
-        self, agent_id: str, trigger: str, day: str, *, during_rest: bool = False
+        self,
+        agent_id: str,
+        trigger: str,
+        day: str,
+        *,
+        during_rest: bool = False,
+        initiative: Initiative | None = None,
     ) -> int:
         def op(db: sqlite3.Connection) -> int:
             cur = db.execute(
@@ -784,7 +799,90 @@ class Store:
                 " VALUES (?, ?, ?, ?, ?, ?)",
                 (agent_id, trigger, day, utcnow(), trigger != "keepalive", during_rest),
             )
+            if initiative is None:
+                return int(cur.lastrowid)
+            if initiative.morning is not None:
+                _set_state(db, f"morning:{agent_id}", str(initiative.morning.day))
+            if initiative.reminders:
+                db.executemany(
+                    "DELETE FROM later_reminders WHERE id = ? AND agent_id = ?",
+                    [(reminder.id, agent_id) for reminder in initiative.reminders],
+                )
+                if trigger == "self" and initiative.morning is None:
+                    count = _later_wakes(db, agent_id, day) + 1
+                    _set_state(db, f"later-count:{agent_id}", f"{day} {count}")
             return int(cur.lastrowid)
+
+        return await self._run(op)
+
+    # -- private reminders and daily initiative budget ------------------------
+
+    async def add_reminders(self, agent_id: str, reminders: list[Later]) -> None:
+        if not reminders:
+            return
+
+        def op(db: sqlite3.Connection) -> None:
+            db.execute("BEGIN IMMEDIATE")
+            used = db.execute(
+                "SELECT COUNT(*) FROM later_reminders WHERE agent_id = ?", (agent_id,)
+            ).fetchone()[0]
+            db.executemany(
+                "INSERT INTO later_reminders (agent_id, due_at, morning_only, topic)"
+                " VALUES (?, ?, ?, ?)",
+                [
+                    (
+                        agent_id,
+                        item.due_at.isoformat(timespec="microseconds"),
+                        item.morning_only,
+                        item.topic,
+                    )
+                    for item in reminders[: max(0, MAX_PENDING_LATER - used)]
+                ],
+            )
+
+        await self._run(op)
+
+    async def due_reminders(
+        self, agent_id: str, now: datetime, morning: Morning | None
+    ) -> tuple[Reminder, ...]:
+        def op(db: sqlite3.Connection) -> tuple[Reminder, ...]:
+            rows = db.execute(
+                "SELECT id, due_at, morning_only, topic FROM later_reminders WHERE agent_id = ?"
+                " AND ((morning_only = 0 AND due_at <= ?) OR (morning_only = 1 AND due_at < ?))"
+                " ORDER BY due_at, id",
+                (
+                    agent_id,
+                    now.astimezone(UTC).isoformat(timespec="microseconds"),
+                    morning.woke_at.isoformat(timespec="microseconds") if morning else None,
+                ),
+            )
+            return tuple(
+                Reminder(datetime.fromisoformat(due), bool(morning_only), topic, reminder_id)
+                for reminder_id, due, morning_only, topic in rows
+            )
+
+        return await self._run(op)
+
+    async def next_reminder_at(self, now: datetime) -> datetime | None:
+        def op(db: sqlite3.Connection) -> datetime | None:
+            stamp = db.execute(
+                "SELECT MIN(due_at) FROM later_reminders WHERE morning_only = 0 AND due_at > ?",
+                (now.astimezone(UTC).isoformat(timespec="microseconds"),),
+            ).fetchone()[0]
+            return datetime.fromisoformat(stamp) if stamp else None
+
+        return await self._run(op)
+
+    async def self_wake_allowed(
+        self, agent_id: str, day: str, room_cap: int, later_cap: int | None
+    ) -> bool:
+        def op(db: sqlite3.Connection) -> bool:
+            used = db.execute(
+                "SELECT COUNT(*) FROM wake_runs WHERE day = ? AND trigger = 'self'", (day,)
+            ).fetchone()[0]
+            return used < room_cap and (
+                later_cap is None or _later_wakes(db, agent_id, day) < later_cap
+            )
 
         return await self._run(op)
 
@@ -983,3 +1081,14 @@ def _set_state(db: sqlite3.Connection, key: str, value: str) -> None:
         " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         (key, value),
     )
+
+
+def _later_wakes(db: sqlite3.Connection, agent_id: str, day: str) -> int:
+    row = db.execute(
+        "SELECT value FROM room_state WHERE key = ?", (f"later-count:{agent_id}",)
+    ).fetchone()
+    if row is not None:
+        saved_day, count = row[0].split()
+        if saved_day == day:
+            return int(count)
+    return 0

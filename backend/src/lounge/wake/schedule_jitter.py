@@ -8,7 +8,7 @@ from hashlib import sha256
 from secrets import randbelow
 
 from ..store import Store
-from .schedule import MINUTES_PER_DAY, DailySchedule, _boundary, _minute
+from .schedule import MINUTES_PER_DAY, DailySchedule, Morning, _boundary, _minute
 
 ONE_DAY = timedelta(days=1)
 
@@ -16,13 +16,6 @@ ONE_DAY = timedelta(days=1)
 def _draw(center: int, spread: int, earliest: int, latest: int) -> int:
     minute = center + (randbelow(2 * spread + 1) - spread if spread else 0)
     return max(earliest, min(minute, latest))
-
-
-@dataclass(frozen=True)
-class Morning:
-    day: date
-    slept_at: datetime
-    woke_at: datetime
 
 
 @dataclass(frozen=True)

@@ -39,7 +39,7 @@ export interface LastRun {
   started_at: string
   finished_at: string | null
   status: RunStatus
-  trigger: 'human' | 'agent'
+  trigger: 'human' | 'agent' | 'self'
 }
 
 export interface AgentStats {

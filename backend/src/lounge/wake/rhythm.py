@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -11,6 +12,7 @@ from zoneinfo import ZoneInfo
 from ..adapters import AdapterError, Final, SessionAdapter
 from ..config import SKIM_RECENT_MESSAGES, LoungeConfig, MemberConfig, MemoryConfig
 from ..store import Message, Store, UnreadBatch
+from .initiative import parse_later
 from .memory import (
     MemoryError_,
     memory_packet,
@@ -50,9 +52,10 @@ class MemorySnapshot:
 
 
 class SessionMemory:
-    def __init__(self, config: LoungeConfig, store: Store) -> None:
+    def __init__(self, config: LoungeConfig, store: Store, now: Callable[[], datetime]) -> None:
         self.config = config
         self.store = store
+        self._now = now
         self._tz = ZoneInfo(config.limits.timezone)
 
     def _midnight(self, day: date) -> str:
@@ -134,7 +137,11 @@ class SessionMemory:
             raise AdapterError("adapter did not finish in the selected session")
         if final.cost_is_cumulative and final.cost_usd is not None:
             await self.store.claude_cost_delta(session_id, final.cost_usd)
-        await snapshot.publish(agent.memory, day, final.text)
+        notes, reminders = parse_later(
+            final.text, self._now(), has_schedule=agent.schedule.online is not None
+        )
+        await snapshot.publish(agent.memory, day, notes)
+        await self.store.add_reminders(agent.id, reminders)
 
     @staticmethod
     def _read_snapshot(agent: MemberConfig) -> MemorySnapshot:
@@ -183,6 +190,8 @@ class SessionMemory:
         snapshot: MemorySnapshot | None,
         *,
         status: str | None,
+        self_wake: bool,
+        woke_at: datetime,
     ) -> tuple[str, MemorySnapshot | None, set[int]]:
         assert agent.memory
         through = batch.through or 0
@@ -215,6 +224,8 @@ class SessionMemory:
             skim_notice=skim_notice,
             first_context=first,
             status=status,
+            self_wake=self_wake,
+            woke_at=woke_at,
         )
         if own:
             old = await self.store.with_reply_previews(old)
