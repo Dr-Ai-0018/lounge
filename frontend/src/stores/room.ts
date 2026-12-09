@@ -46,6 +46,7 @@ export function createRoomStore() {
   const aliases = reactive(new Map<number, string>())
   // Rows that arrived with a snapshot or history page appear without an entrance animation.
   const settled = new Set<string>()
+  const incoming = new Set<(message: Message) => void>()
   // reaction.updated for a message we have not loaded yet, kept while a history page is on its
   // way: the page may have been read before the reaction changed.
   const lateReactions = new Map<number, Record<string, string[]>>()
@@ -148,6 +149,7 @@ export function createRoomStore() {
         clearAcknowledgement(event.client_id ?? undefined)
         state.pending = state.pending.filter((item) => item.client_id !== event.client_id)
         state.messages = unique([...state.messages, event.message])
+        if (event.message.author !== state.me) incoming.forEach((listener) => listener(event.message))
         break
       }
       case 'message.discarded':
@@ -308,6 +310,10 @@ export function createRoomStore() {
     member,
     message: (id: number) => messageMap.value.get(id),
     isSettled: (key: string) => settled.has(key),
+    onIncoming(listener: (message: Message) => void) {
+      incoming.add(listener)
+      return () => { incoming.delete(listener) }
+    },
     send,
     retry,
     loadHistory,

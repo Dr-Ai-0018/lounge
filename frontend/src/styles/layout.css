@@ -273,7 +273,8 @@
   background: color-mix(in srgb, var(--text) 6%, transparent);
 }
 
-.quiet-toggle.on {
+.quiet-toggle.on,
+.notify-toggle.on {
   color: var(--accent);
   background: var(--accent-soft);
 }
