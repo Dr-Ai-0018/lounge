@@ -133,7 +133,7 @@ class CodexCliAdapter(_AdapterBase):
     session_id: str | None = Field(None, min_length=1)
     executable: str = "codex"
     profile: str | None = None
-    sandbox: Literal["read-only", "workspace-write"] = "read-only"
+    sandbox: Literal["read-only", "workspace-write", "danger-full-access"] = "read-only"
 
 
 class CommandAdapter(_AdapterBase):
@@ -264,11 +264,6 @@ class MemberConfig(_Strict):
             self.rhythm.session == "persistent" or isinstance(self.adapter, CommandAdapter)
         ):
             raise ValueError("consolidation needs daily or idle rotation and a session adapter")
-        if self.memory is not None and (
-            (isinstance(self.adapter, ClaudeCliAdapter) and self.adapter.allow_tools)
-            or (isinstance(self.adapter, CodexCliAdapter) and self.adapter.sandbox != "read-only")
-        ):
-            raise ValueError("memory needs Claude tools disabled or Codex read-only sandbox")
         return self
 
 
