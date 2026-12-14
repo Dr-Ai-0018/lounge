@@ -36,7 +36,7 @@ from ..hub import Hub
 from ..members import Members
 from ..store import Message, Store, UnreadBatch
 from .bubbles import split_bubbles
-from .initiative import Initiative, parse_later
+from .initiative import Initiative, drift_gap_minutes, parse_later
 from .keepalive import refresh_cache
 from .memory import MemoryError_, read_persona_file
 from .prompt import (
@@ -697,15 +697,29 @@ class WakeEngine:
         morning = schedule.morning(now, self._chosen_bedtimes.get(agent_id)) if schedule else None
         if morning and await self.store.get_state(f"morning:{agent_id}") == str(morning.day):
             morning = None
-        return Initiative(morning, await self.store.due_reminders(agent_id, now, morning))
+        reminders = await self.store.due_reminders(agent_id, now, morning)
+        return Initiative(morning, reminders, drift=await self._drift_due(agent_id, now))
+
+    async def _drift_due(self, agent_id: str, now: datetime) -> bool:
+        member = self.config.member(agent_id)
+        bounds = member.rhythm.drift_minutes if member else None
+        if bounds is None or not self._online(agent_id, now):
+            return False
+        last = await self.store.last_wake_started(agent_id)
+        if last is None:
+            return False
+        gap = drift_gap_minutes(agent_id, last, bounds)
+        return now.astimezone(UTC) - last >= timedelta(minutes=gap)
 
     async def _can_start_self(self, agent_id: str, now: datetime, plan: Initiative) -> bool:
         limits = self.config.limits
-        return bool(plan.morning or plan.reminders) and await self.store.self_wake_allowed(
+        return bool(
+            plan.morning or plan.reminders or plan.drift
+        ) and await self.store.self_wake_allowed(
             agent_id,
             now.date().isoformat(),
             limits.self_wakes_per_day,
-            None if plan.morning else limits.later_wakes_per_agent_per_day,
+            None if plan.morning or plan.drift else limits.later_wakes_per_agent_per_day,
         )
 
     async def _run(

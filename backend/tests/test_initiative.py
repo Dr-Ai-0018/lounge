@@ -338,3 +338,67 @@ async def test_self_post_after_goodnight_can_start_a_new_round(tmp_path, clock, 
             assert (await store.recent_runs("reader", 1))[0]["trigger"] == "self"
         finally:
             await engine.close()
+
+
+async def test_drift_wakes_once_after_a_quiet_stretch(tmp_path, clock):
+    config = config_for(tmp_path, rhythm={"drift_minutes": [30, 30]})
+    adapter = PassScript("[[pass]]")
+    with closing(Store(config.server.data_dir)) as store:
+        _, engine = room(config, store, adapter)
+        await engine.load_room_state()
+        try:
+            await engine._release_deferred(clock.now)
+            await engine.idle()
+            assert adapter.prompts == []  # never woke yet: the morning handles first wakes
+            await engine.wake("reader")
+            await engine.idle()
+            clock.advance(minutes=29)
+            await engine._release_deferred(clock.now)
+            await engine.idle()
+            assert len(adapter.prompts) == 1
+            clock.advance(minutes=1)
+            await engine._release_deferred(clock.now)
+            await engine.idle()
+            assert len(adapter.prompts) == 2
+            assert adapter.prompts[-1].startswith("没人叫我，我自己醒了一会儿")
+            assert (await store.recent_runs("reader", 1))[0]["trigger"] == "self"
+            await engine._release_deferred(clock.now)
+            await engine.idle()
+            assert len(adapter.prompts) == 2
+        finally:
+            await engine.close()
+
+
+async def test_drift_stays_asleep_outside_online_hours(tmp_path, clock):
+    config = config_for(
+        tmp_path,
+        rhythm={"drift_minutes": [90, 90]},
+        schedule={"online": ["08:00-22:00"]},
+    )
+    adapter = PassScript("[[pass]]")
+    clock.now = datetime(2026, 1, 7, 21, 0, tzinfo=UTC)
+    with closing(Store(config.server.data_dir)) as store:
+        _, engine = room(config, store, adapter)
+        await engine.load_room_state()
+        try:
+            await engine.wake("reader")
+            await engine.idle()
+            clock.advance(hours=1, minutes=31)
+            await engine._release_deferred(clock.now)
+            await engine.idle()
+            assert len(adapter.prompts) == 1
+        finally:
+            await engine.close()
+
+
+def test_drift_gap_is_stable_and_within_bounds():
+    from lounge.wake.initiative import drift_gap_minutes
+
+    since = datetime(2026, 1, 7, 9, 0, tzinfo=UTC)
+    gaps = {
+        drift_gap_minutes("reader", since + timedelta(minutes=i), (60, 150)) for i in range(200)
+    }
+    assert min(gaps) >= 60 and max(gaps) <= 150 and len(gaps) > 20
+    assert drift_gap_minutes("reader", since, (60, 150)) == drift_gap_minutes(
+        "reader", since, (60, 150)
+    )

@@ -109,6 +109,13 @@ as a normal range with equal endpoints. Omit `keepalive_minutes` to disable
 cache refreshes. `keepalive_max` defaults to 3 refreshes between wakes. Refreshes
 only run during online hours.
 
+`drift_minutes` (an inclusive range like `[60, 120]`, minutes from 1 to 1440) lets an
+agent wake on its own during online hours once that long has passed since its last
+wake started. The gap is drawn per wake and stays the same across restarts. Drift
+wakes never happen during rest, wait for the first wake of the day, and count
+toward the room-wide `[limits] self_wakes_per_day` (default 6), so raise that too.
+Omit it to disable.
+
 `consolidate` defaults to `false` and requires a CLI session adapter with `idle` or
 `daily` rotation. For idle rotation it enables memory consolidation as part of the
 new session's first wake. Both modes support manual consolidation. See

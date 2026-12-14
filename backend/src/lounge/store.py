@@ -783,6 +783,20 @@ class Store:
 
         return await self._run(op)
 
+    async def last_wake_started(self, agent_id: str) -> datetime | None:
+        """When my latest wake (other than cache refreshes and rest wakes) began, any outcome."""
+
+        def op(db: sqlite3.Connection) -> datetime | None:
+            row = db.execute(
+                "SELECT started_at FROM wake_runs WHERE agent_id = ?"
+                " AND trigger != 'keepalive' AND during_rest = 0"
+                " ORDER BY id DESC LIMIT 1",
+                (agent_id,),
+            ).fetchone()
+            return datetime.fromisoformat(row[0]) if row and row[0] else None
+
+        return await self._run(op)
+
     async def start_run(
         self,
         agent_id: str,

@@ -1,5 +1,6 @@
 """Parse private reminders and format initiative notifications."""
 
+import hashlib
 import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -80,6 +81,7 @@ def _due_at(when: str, now: datetime) -> datetime | None:
 class Initiative:
     morning: Morning | None = None
     reminders: tuple[Reminder, ...] = ()
+    drift: bool = False
 
     def notice(
         self, today: date, overnight_count: int | None, threads: str, *, in_memory: bool
@@ -94,7 +96,18 @@ class Initiative:
                 elif due := _due_threads(threads, today):
                     lines.extend(("我记着这些到期或快到期的事：", *due))
         lines.extend(f"我之前想着：{reminder.topic}" for reminder in self.reminders)
+        if self.drift and self.morning is None:
+            lines.append(
+                "没人叫我，我自己醒了一会儿。想做点什么、找人聊聊，或者看一眼接着歇着，都由我。"
+            )
         return "\n".join(lines)
+
+
+def drift_gap_minutes(agent_id: str, since: datetime, bounds: tuple[int, int]) -> int:
+    """A random-looking gap that stays the same for the same last wake, across restarts."""
+    low, high = bounds
+    digest = hashlib.sha256(f"{agent_id}|{since.isoformat()}".encode()).digest()
+    return low + int.from_bytes(digest[:8]) % (high - low + 1)
 
 
 def _due_threads(threads: str, today: date) -> list[str]:

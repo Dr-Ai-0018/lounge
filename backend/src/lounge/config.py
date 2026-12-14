@@ -155,6 +155,8 @@ class MemoryConfig(_Strict):
 
 _KeepaliveMinute = Annotated[int, Field(gt=0, lt=60, strict=True)]
 _KeepaliveRange = tuple[_KeepaliveMinute, _KeepaliveMinute]
+_DriftMinute = Annotated[int, Field(gt=0, le=1440, strict=True)]
+_DriftRange = tuple[_DriftMinute, _DriftMinute]
 
 
 class RhythmConfig(_Strict):
@@ -164,6 +166,8 @@ class RhythmConfig(_Strict):
     keepalive_early_minutes: _KeepaliveRange = (30, 45)
     keepalive_early_chance: float = Field(0.2, ge=0, le=1, strict=True)
     keepalive_max: int = Field(3, gt=0, strict=True)
+    # While online, wake once on my own after this many quiet minutes since my last wake.
+    drift_minutes: _DriftRange | None = None
     consolidate: bool = False
 
     @field_validator("keepalive_minutes", mode="before")
@@ -171,7 +175,7 @@ class RhythmConfig(_Strict):
     def _legacy_keepalive_minutes(cls, value: object) -> object:
         return (value, value) if type(value) is int else value
 
-    @field_validator("keepalive_minutes", "keepalive_early_minutes")
+    @field_validator("keepalive_minutes", "keepalive_early_minutes", "drift_minutes")
     @classmethod
     def _ordered_keepalive_minutes(cls, value: _KeepaliveRange | None) -> _KeepaliveRange | None:
         if value is not None and value[0] > value[1]:
