@@ -21,7 +21,6 @@ export type TimelineItem<R extends TimelineRow> =
 export interface TimelineText {
   importStart: string
   importEnd: string
-  roundEnd: (author: string) => string
 }
 
 /** Gap after which a new time separator is shown and bubble groups break. */
@@ -41,7 +40,6 @@ export function timeLabel(at: Date, now: Date = new Date()): string {
 export function buildTimeline<R extends TimelineRow>(
   rows: readonly R[],
   text: TimelineText,
-  authorName: (id: string) => string,
   now: Date = new Date(),
 ): TimelineItem<R>[] {
   const items: TimelineItem<R>[] = []
@@ -89,12 +87,8 @@ export function buildTimeline<R extends TimelineRow>(
     const item = { kind: 'row' as const, key: row.key, row, position: (joins ? 'last' : 'single') as GroupPosition }
     items.push(item)
     lastRow = item
-    breakGroup = false
-
-    if (row.meta.end === true) {
-      closeGroup()
-      items.push({ kind: 'system', key: `end-${row.key}`, text: text.roundEnd(authorName(row.author)) })
-    }
+    // Keep separate replies distinct without announcing the end of a round.
+    breakGroup = row.meta.end === true
     previous = row
   }
   if (previous?.meta.imported === true) {

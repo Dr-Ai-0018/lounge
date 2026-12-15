@@ -89,19 +89,22 @@ test('mentions are highlighted in text but not inside code', () => {
 
 const T = (minutes) => new Date(Date.UTC(2026, 0, 1, 12, minutes)).toISOString()
 const row = (id, author, minutes, meta = {}) => ({ key: `m${id}`, id, author, created_at: T(minutes), meta })
-const text = { importStart: 'IMPORT', importEnd: 'MOVED IN', roundEnd: (name) => `${name} END` }
+const text = {
+  importStart: 'IMPORT',
+  importEnd: 'MOVED IN',
+}
 const kinds = (items) => [...items].map((item) => item.kind === 'row' ? `${item.row.key.replace(/^m/, '')}:${item.position}` : item.kind === 'time' ? 'time' : item.text)
 
-test('timeline groups consecutive messages and breaks on gaps, authors and system lines', () => {
+test('timeline breaks groups on gaps, author changes and silent round ends', () => {
   const items = timeline.buildTimeline([
     row(1, 'alex', 0), row(2, 'alex', 1), row(3, 'alex', 2),
     row(4, 'willow', 3),
     row(5, 'willow', 20), row(6, 'willow', 21, { end: true }),
     row(7, 'willow', 22),
-  ], text, (id) => id)
+  ], text)
   assert.deepEqual(kinds(items), [
     'time', '1:first', '2:middle', '3:last', '4:single',
-    'time', '5:first', '6:last', 'willow END', '7:single',
+    'time', '5:first', '6:last', '7:single',
   ])
 })
 
@@ -110,7 +113,7 @@ test('imported history is framed and pending rows follow without their own time 
   const items = timeline.buildTimeline([
     row(1, 'alex', 0, { imported: true }), row(2, 'alex', 1, { imported: true }),
     row(3, 'alex', 2), pending,
-  ], text, (id) => id)
+  ], text)
   assert.deepEqual(kinds(items), ['IMPORT', 'time', '1:first', '2:last', 'MOVED IN', '3:single', 'd:single'])
 })
 
@@ -140,7 +143,7 @@ test('Shanghai midnight starts a separator and trailing imported history is clos
     ...row(2, 'alex', 0, { imported: true }),
     created_at: '2026-01-01T16:01:00Z',
   }
-  assert.deepEqual(kinds(timeline.buildTimeline([late, early], text, (id) => id)), [
+  assert.deepEqual(kinds(timeline.buildTimeline([late, early], text)), [
     'IMPORT', 'time', '1:single', 'time', '2:single', 'MOVED IN',
   ])
 })
@@ -151,7 +154,7 @@ test('midnight elsewhere does not split a group on the same Shanghai day', () =>
       { ...row(1, 'alex', 0), created_at: `2026-01-01T23:59:00${offset}` },
       { ...row(2, 'alex', 0), created_at: `2026-01-02T00:01:00${offset}` },
     ]
-    assert.deepEqual(kinds(timeline.buildTimeline(messages, text, (id) => id)), ['time', '1:first', '2:last'])
+    assert.deepEqual(kinds(timeline.buildTimeline(messages, text)), ['time', '1:first', '2:last'])
   }
 })
 

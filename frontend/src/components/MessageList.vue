@@ -41,8 +41,7 @@ const timeline = computed(() => {
   return buildTimeline(rows.value, {
     importStart: '以下是从别处搬来的旧话',
     importEnd: `旧话就到这里，欢迎来到${room}`,
-    roundEnd: (name) => `${name}收了个尾，${room}安静下来了`,
-  }, (id) => props.room.member(id).display_name)
+  })
 })
 
 function jump(id: number) {
