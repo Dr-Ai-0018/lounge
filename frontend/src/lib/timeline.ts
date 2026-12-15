@@ -1,6 +1,8 @@
 // Turns the flat list of chat rows into what the message list draws: time separators,
 // system lines and bubble groups. Pure, so it can be tested without a browser.
 
+import { clockText, dayNumber, wallClock } from './clock'
+
 export interface TimelineRow {
   key: string
   id: number | null
@@ -26,14 +28,14 @@ export interface TimelineText {
 export const TIME_GAP_MS = 5 * 60 * 1000
 
 export function timeLabel(at: Date, now: Date = new Date()): string {
-  const clock = at.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
-  const day = (date: Date) => new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
-  const days = Math.round((day(now) - day(at)) / 86_400_000)
+  const clock = clockText(at)
+  const days = dayNumber(now) - dayNumber(at)
   if (days === 0) return `今天 ${clock}`
   if (days === 1) return `昨天 ${clock}`
-  const date = `${at.getMonth() + 1}月${at.getDate()}日`
-  if (at.getFullYear() === now.getFullYear()) return `${date} ${clock}`
-  return `${at.getFullYear()}年${date} ${clock}`
+  const w = wallClock(at)
+  const date = `${w.month}月${w.day}日`
+  if (w.year === wallClock(now).year) return `${date} ${clock}`
+  return `${w.year}年${date} ${clock}`
 }
 
 export function buildTimeline<R extends TimelineRow>(
@@ -47,6 +49,7 @@ export function buildTimeline<R extends TimelineRow>(
   // Drafts and pending rows carry this browser's clock, which may disagree with the server.
   // They never get their own separator; they simply follow the last stored message.
   let lastTime: number | undefined
+  let lastDay: number | undefined
   let breakGroup = true
   let lastRow: Extract<TimelineItem<R>, { kind: 'row' }> | undefined
 
@@ -67,12 +70,16 @@ export function buildTimeline<R extends TimelineRow>(
 
     if (stored) {
       const at = Date.parse(row.created_at)
-      const newDay = lastTime !== undefined && new Date(at).toDateString() !== new Date(lastTime).toDateString()
-      if (Number.isFinite(at) && (lastTime === undefined || newDay || at - lastTime >= TIME_GAP_MS)) {
-        closeGroup()
-        items.push({ kind: 'time', key: `time-${row.key}`, label: timeLabel(new Date(at), now) })
+      if (Number.isFinite(at)) {
+        const date = new Date(at)
+        const day = dayNumber(date)
+        if (lastTime === undefined || day !== lastDay || at - lastTime >= TIME_GAP_MS) {
+          closeGroup()
+          items.push({ kind: 'time', key: `time-${row.key}`, label: timeLabel(date, now) })
+        }
+        lastTime = at
+        lastDay = day
       }
-      if (Number.isFinite(at)) lastTime = at
     }
 
     const joins = !breakGroup && lastRow !== undefined && lastRow.row.author === row.author

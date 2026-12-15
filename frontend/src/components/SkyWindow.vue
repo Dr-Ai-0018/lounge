@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
+import { clockText, wallClock } from '../lib/clock'
 
 // The one piece of decoration in the room: a small window whose sky follows the real clock.
 defineProps<{ busy: boolean }>()
@@ -9,13 +10,14 @@ const timer = window.setInterval(() => { now.value = new Date() }, 30_000)
 onBeforeUnmount(() => window.clearInterval(timer))
 
 const phase = computed(() => {
-  const h = now.value.getHours() + now.value.getMinutes() / 60
+  const w = wallClock(now.value)
+  const h = w.hour + w.minute / 60
   if (h >= 5 && h < 7) return { key: 'dawn', label: '清晨' }
   if (h >= 7 && h < 17) return { key: 'day', label: '白天' }
   if (h >= 17 && h < 19.5) return { key: 'dusk', label: '傍晚' }
   return { key: 'night', label: '夜里' }
 })
-const clock = computed(() => now.value.toTimeString().slice(0, 5))
+const clock = computed(() => clockText(now.value))
 </script>
 
 <template>

@@ -27,7 +27,8 @@ function load(name, imports = {}) {
 const presentation = load('presentation')
 const protocol = load('protocol')
 const markdown = load('markdown', { 'markdown-it': require('markdown-it'), './presentation': presentation })
-const timeline = load('timeline')
+const clock = load('clock')
+const timeline = load('timeline', { './clock': clock })
 
 const members = [
   { id: 'alex', display_name: 'Alex', kind: 'human' },
@@ -114,16 +115,43 @@ test('imported history is framed and pending rows follow without their own time 
 })
 
 test('time labels say today, yesterday, a date, or a dated year', () => {
-  const now = new Date(2026, 11, 5, 20, 0)
-  assert.equal(timeline.timeLabel(new Date(2026, 11, 5, 19, 53), now), '今天 19:53')
-  assert.equal(timeline.timeLabel(new Date(2026, 11, 4, 8, 10), now), '昨天 08:10')
-  assert.equal(timeline.timeLabel(new Date(2026, 11, 1, 21, 0), now), '12月1日 21:00')
-  assert.equal(timeline.timeLabel(new Date(2025, 11, 1, 21, 0), now), '2025年12月1日 21:00')
+  // Times are given in UTC; the room always shows them in UTC+8.
+  const at = (y, m, d, h, min) => new Date(Date.UTC(y, m, d, h - 8, min))
+  const now = at(2026, 11, 5, 20, 0)
+  assert.equal(timeline.timeLabel(at(2026, 11, 5, 19, 53), now), '今天 19:53')
+  assert.equal(timeline.timeLabel(at(2026, 11, 4, 8, 10), now), '昨天 08:10')
+  assert.equal(timeline.timeLabel(at(2026, 11, 1, 21, 0), now), '12月1日 21:00')
+  assert.equal(timeline.timeLabel(at(2025, 11, 1, 21, 0), now), '2025年12月1日 21:00')
 })
 
-test('a new local day always starts a separator, and trailing imported history is closed', () => {
-  const late = { key: 'a', id: 1, author: 'alex', created_at: new Date(2026, 0, 1, 23, 59).toISOString(), meta: { imported: true } }
-  const early = { key: 'b', id: 2, author: 'alex', created_at: new Date(2026, 0, 2, 0, 1).toISOString(), meta: { imported: true } }
-  assert.deepEqual(kinds(timeline.buildTimeline([late, early], text, (id) => id)), ['IMPORT', 'time', 'a:single', 'time', 'b:single', 'MOVED IN'])
+test('clock shows UTC+8 regardless of the browser zone', () => {
+  const lateUtc = new Date(Date.UTC(2026, 11, 14, 16, 19)) // 00:19 on the 15th in UTC+8
+  assert.equal(clock.clockText(lateUtc), '00:19')
+  assert.equal(timeline.timeLabel(lateUtc, new Date(Date.UTC(2026, 11, 15, 2, 0))), '今天 00:19')
+  assert.deepEqual({ ...clock.wallClock(lateUtc) }, { year: 2026, month: 12, day: 15, hour: 0, minute: 19 })
+})
+
+test('Shanghai midnight starts a separator and trailing imported history is closed', () => {
+  const late = {
+    ...row(1, 'alex', 0, { imported: true }),
+    created_at: '2026-01-01T15:59:00Z',
+  }
+  const early = {
+    ...row(2, 'alex', 0, { imported: true }),
+    created_at: '2026-01-01T16:01:00Z',
+  }
+  assert.deepEqual(kinds(timeline.buildTimeline([late, early], text, (id) => id)), [
+    'IMPORT', 'time', '1:single', 'time', '2:single', 'MOVED IN',
+  ])
+})
+
+test('midnight elsewhere does not split a group on the same Shanghai day', () => {
+  for (const offset of ['Z', '-08:00', '+13:00']) {
+    const messages = [
+      { ...row(1, 'alex', 0), created_at: `2026-01-01T23:59:00${offset}` },
+      { ...row(2, 'alex', 0), created_at: `2026-01-02T00:01:00${offset}` },
+    ]
+    assert.deepEqual(kinds(timeline.buildTimeline(messages, text, (id) => id)), ['time', '1:first', '2:last'])
+  }
 })
 

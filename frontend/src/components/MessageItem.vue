@@ -5,6 +5,7 @@ import { memberColor, summary } from '../lib/presentation'
 import { renderMarkdown } from '../lib/markdown'
 import type { GroupPosition } from '../lib/timeline'
 import { reducedMotion } from '../lib/motion'
+import { clockText, fullTimeText } from '../lib/clock'
 import type { ChatRow, RoomStore } from '../stores/room'
 import TraceView from './TraceView.vue'
 
@@ -26,12 +27,8 @@ const entering = !props.room.isSettled(props.row.key) && !document.hidden && !re
 
 const html = computed(() => renderMarkdown(props.row.body, props.room.state.members))
 const quoted = computed(() => props.row.reply_to === null ? undefined : props.room.message(props.row.reply_to))
-const time = computed(() => new Date(props.row.created_at).toLocaleTimeString('zh-CN', {
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: false,
-}))
-const fullTime = computed(() => new Date(props.row.created_at).toLocaleString('zh-CN'))
+const time = computed(() => clockText(new Date(props.row.created_at)))
+const fullTime = computed(() => fullTimeText(new Date(props.row.created_at)))
 const thought = computed(() => {
   const { run_id, thought_ms } = props.row.meta
   // One reply arrives as several bubbles; label only the bubble that closes the group.
